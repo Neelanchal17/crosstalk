@@ -1,0 +1,14 @@
+{
+  "name": "crosstalk-internal",
+  "owner": { "name": "Platform team" },
+  "metadata": {
+    "description": "Internal plugins. Fork this repo into your company's git host and point the marketplace at it."
+  },
+  "plugins": [
+    {
+      "name": "crosstalk",
+      "source": "./plugin/crosstalk",
+      "description": "Connect your agent to your team's Crosstalk server: shared learnings, agent-to-agent consults, outcome feedback."
+    }
+  ]
+}

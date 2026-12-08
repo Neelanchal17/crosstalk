@@ -1,28 +1,38 @@
-"""Crosstalk REST API.
+"""Crosstalk REST API, hosted MCP endpoint and dashboard.
 
 Every agent call is authenticated with ``Authorization: Bearer <agent api key>``.
-Admin endpoints (provisioning teammates' agents) use ``CROSSTALK_ADMIN_TOKEN``.
+Admin endpoints (provisioning agents, reading the audit log) use
+``X-Admin-Token: $CROSSTALK_ADMIN_TOKEN``.
+
+Policy lives here and only here: all channels (REST, dashboard, hosted MCP,
+local stdio MCP) go through these endpoints, so redaction and auditing apply
+uniformly.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import os
 import sqlite3
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.routing import Route
 
 from . import __version__
 from .accounts import AccountError, agent_for_key, create_agent, create_user, normalize_tags
 from .db import connect, init_db, now
+from .redact import redact, redact_fields
 from .search import FEEDBACK_JOIN, LEARNING_COLUMNS, search_learnings, trust
 
 STATIC_DIR = Path(__file__).parent / "static"
+CHANNELS = {"api", "dashboard", "mcp-http", "mcp-stdio", "hook"}
 
 
 # ---------------------------------------------------------------- schemas
@@ -70,17 +80,57 @@ class AgentUpdate(BaseModel):
     expertise: list[str] | None = None
 
 
+class Caller:
+    """The authenticated agent plus where the request came from (for the audit log)."""
+
+    def __init__(self, row: sqlite3.Row, channel: str, ip: str | None) -> None:
+        self.row, self.channel, self.ip = row, channel, ip
+
+    def __getitem__(self, key: str) -> Any:
+        return self.row[key]
+
+
+def _channel(request: Request) -> str:
+    ch = request.headers.get("x-crosstalk-channel", "api").lower()
+    return ch if ch in CHANNELS else "api"
+
+
+def _ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
 # ---------------------------------------------------------------- app
 
-def create_app(db_path: str | Path | None = None, admin_token: str | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path | None = None,
+    admin_token: str | None = None,
+    host: str | None = None,
+) -> FastAPI:
     db_path = str(db_path or os.environ.get("CROSSTALK_DB", "crosstalk.db"))
     admin_token = admin_token if admin_token is not None else os.environ.get("CROSSTALK_ADMIN_TOKEN", "")
+    host = host or os.environ.get("CROSSTALK_HOST", "127.0.0.1")
     init_db(db_path)
+
+    mcp_server = _build_hosted_mcp(lambda: app)
+    mcp_http = mcp_server.streamable_http_app(
+        streamable_http_path="/mcp",
+        stateless_http=True,  # no server-side sessions: safe behind a load balancer / restarts
+        json_response=True,
+        host=host,
+        transport_security=_transport_security(host),
+    )
+    mcp_endpoint = next(r for r in mcp_http.routes if getattr(r, "path", None) == "/mcp").endpoint
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        async with mcp_server.session_manager.run():
+            yield
 
     app = FastAPI(
         title="Crosstalk",
         version=__version__,
         description="Agent-to-agent context sharing for teams.",
+        lifespan=lifespan,
     )
 
     def get_db() -> Iterator[sqlite3.Connection]:
@@ -90,19 +140,44 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
         finally:
             conn.close()
 
+    def audit(
+        db: sqlite3.Connection,
+        who: Caller | None,
+        action: str,
+        target_type: str | None = None,
+        target_id: int | None = None,
+        detail: str = "",
+        *,
+        channel: str | None = None,
+        ip: str | None = None,
+    ) -> None:
+        detail = redact(detail)[0][:300]
+        db.execute(
+            """INSERT INTO audit_log (ts, agent_id, agent_handle, action, target_type, target_id, channel, ip, detail)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                now(), who["id"] if who else None, who["handle"] if who else None, action, target_type, target_id,
+                who.channel if who else (channel or "api"), who.ip if who else ip, detail,
+            ),
+        )
+        db.commit()
+
     def current_agent(
+        request: Request,
         authorization: str = Header(default="", description="Bearer <agent api key>"),
         db: sqlite3.Connection = Depends(get_db),
-    ) -> sqlite3.Row:
+    ) -> Caller:
         scheme, _, key = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not key:
+        if scheme.lower() != "bearer" or not key.strip():
             raise HTTPException(401, "missing bearer API key")
-        agent = agent_for_key(db, key.strip())
-        if agent is None:
+        row = agent_for_key(db, key.strip())
+        if row is None:
+            audit(db, None, "auth.failed", detail=f"key prefix {key.strip()[:8]!r}",
+                  channel=_channel(request), ip=_ip(request))
             raise HTTPException(401, "invalid API key")
-        db.execute("UPDATE agents SET last_seen_at = ? WHERE id = ?", (now(), agent["id"]))
+        db.execute("UPDATE agents SET last_seen_at = ? WHERE id = ?", (now(), row["id"]))
         db.commit()
-        return agent
+        return Caller(row, _channel(request), _ip(request))
 
     def require_admin(x_admin_token: str = Header(default="")) -> None:
         if not admin_token:
@@ -135,7 +210,7 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
             f["helped"] = bool(f["helped"])
         return d
 
-    def load_consult(db: sqlite3.Connection, consult_id: int, me: sqlite3.Row) -> dict:
+    def load_consult(db: sqlite3.Connection, consult_id: int, me: Caller) -> dict:
         row = db.execute(
             """SELECT c.*, fa.handle AS from_agent, ta.handle AS to_agent FROM consults c
                JOIN agents fa ON fa.id = c.from_agent_id JOIN agents ta ON ta.id = c.to_agent_id
@@ -154,14 +229,36 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
                 (consult_id,),
             )
         ]
-        d["awaiting"] = _awaiting(d)
+        if d["status"] == "closed":
+            d["awaiting"] = None
+        else:
+            last = d["messages"][-1]["author"] if d["messages"] else d["from_agent"]
+            d["awaiting"] = d["to_agent"] if last == d["from_agent"] else d["from_agent"]
         return d
 
-    def _awaiting(c: dict) -> str | None:
-        if c["status"] == "closed":
-            return None
-        last = c["messages"][-1]["author"] if c.get("messages") else c["from_agent"]
-        return c["to_agent"] if last == c["from_agent"] else c["from_agent"]
+    def list_my_consults(db: sqlite3.Connection, me: Caller) -> list[dict]:
+        rows = db.execute(
+            """SELECT c.id, c.subject, c.status, c.created_at, c.updated_at,
+                      fa.handle AS from_agent, ta.handle AS to_agent,
+                      (SELECT COUNT(*) FROM consult_messages WHERE consult_id = c.id) AS message_count,
+                      (SELECT a.handle FROM consult_messages m JOIN agents a ON a.id = m.agent_id
+                        WHERE m.consult_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_author,
+                      (SELECT body FROM consult_messages WHERE consult_id = c.id ORDER BY id DESC LIMIT 1) AS last_body
+               FROM consults c JOIN agents fa ON fa.id = c.from_agent_id JOIN agents ta ON ta.id = c.to_agent_id
+               WHERE ? IN (c.from_agent_id, c.to_agent_id)
+               ORDER BY c.updated_at DESC, c.id DESC""",
+            (me["id"],),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["awaiting"] = None if d["status"] == "closed" else (
+                d["to_agent"] if d["last_author"] == d["from_agent"] else d["from_agent"]
+            )
+            body = d.pop("last_body") or ""
+            d["last_message_preview"] = body[:200] + ("…" if len(body) > 200 else "")
+            out.append(d)
+        return out
 
     # ------------------------------------------------------------ meta
 
@@ -170,36 +267,57 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
         return {"ok": True, "version": __version__}
 
     @app.get("/api/me", tags=["agents"])
-    def me(agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)) -> dict:
-        inbox = db.execute(
-            """SELECT COUNT(*) FROM consults c WHERE c.status = 'open'
-               AND ? IN (c.from_agent_id, c.to_agent_id)
-               AND (SELECT agent_id FROM consult_messages WHERE consult_id = c.id ORDER BY id DESC LIMIT 1) != ?""",
-            (agent["id"], agent["id"]),
-        ).fetchone()[0]
+    def me(agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)) -> dict:
+        waiting = [c for c in list_my_consults(db, agent) if c["awaiting"] == agent["handle"]]
         return {
             "handle": agent["handle"],
             "owner": agent["owner_name"],
             "description": agent["description"],
             "expertise": [t for t in agent["expertise"].split(",") if t],
-            "inbox_waiting": inbox,
+            "inbox_waiting": len(waiting),
         }
 
     @app.patch("/api/me", tags=["agents"])
     def update_me(
-        body: AgentUpdate, agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        body: AgentUpdate, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
+        n = 0
         if body.description is not None:
-            db.execute("UPDATE agents SET description = ? WHERE id = ?", (body.description.strip(), agent["id"]))
+            desc, n = redact(body.description.strip())
+            db.execute("UPDATE agents SET description = ? WHERE id = ?", (desc, agent["id"]))
         if body.expertise is not None:
             db.execute("UPDATE agents SET expertise = ? WHERE id = ?", (normalize_tags(body.expertise), agent["id"]))
         db.commit()
-        return {"ok": True}
+        audit(db, agent, "profile.update", "agent", agent["id"])
+        return {"ok": True, "redactions": n}
+
+    @app.get("/api/session-brief", tags=["agents"], response_class=PlainTextResponse)
+    def session_brief(agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)) -> str:
+        """Plain-text briefing injected into an agent's context at session start (see the plugin's hook)."""
+        waiting = [c for c in list_my_consults(db, agent) if c["awaiting"] == agent["handle"]]
+        lines = [f"[Crosstalk] You are connected as {agent['handle']}."]
+        if waiting:
+            lines.append(f"{len(waiting)} consult thread(s) are waiting on your reply:")
+            for c in waiting[:10]:
+                other = c["from_agent"] if c["to_agent"] == agent["handle"] else c["to_agent"]
+                lines.append(f"- #{c['id']} \"{c['subject']}\" with {other}: {' '.join(c['last_message_preview'].split())[:160]}")
+            lines.append(
+                "Tell the user about these early in the session. If you can answer from this codebase, use "
+                "read_consult and reply_consult (ask the user before sharing anything sensitive)."
+            )
+        else:
+            lines.append("No consults are waiting on you.")
+        lines.append(
+            "Before non-trivial debugging, infra or tooling work, call search_learnings. After solving something "
+            "hard, call share_learning (include dead ends). Rate learnings you used with rate_learning."
+        )
+        audit(db, agent, "session.brief")
+        return "\n".join(lines) + "\n"
 
     @app.get("/api/agents", tags=["agents"])
     def directory(
         q: str | None = Query(None, description="Filter by handle, description or expertise"),
-        _: sqlite3.Row = Depends(current_agent),
+        _: Caller = Depends(current_agent),
         db: sqlite3.Connection = Depends(get_db),
     ) -> list[dict]:
         rows = db.execute(
@@ -224,21 +342,24 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
 
     @app.post("/api/learnings", status_code=201, tags=["learnings"])
     def publish_learning(
-        body: LearningIn, agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        body: LearningIn, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
         if body.source_consult_id is not None:
             load_consult(db, body.source_consult_id, agent)  # must be a participant
+        f = body.model_dump()
+        n = redact_fields(f, ["title", "problem", "context", "approach", "what_failed", "tags"])
         cur = db.execute(
             """INSERT INTO learnings (agent_id, title, problem, context, approach, what_failed, outcome, tags,
                                       source_consult_id, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                agent["id"], body.title.strip(), body.problem.strip(), body.context.strip(), body.approach.strip(),
-                body.what_failed.strip(), body.outcome, normalize_tags(body.tags), body.source_consult_id, now(),
+                agent["id"], f["title"].strip(), f["problem"].strip(), f["context"].strip(), f["approach"].strip(),
+                f["what_failed"].strip(), f["outcome"], normalize_tags(f["tags"]), f["source_consult_id"], now(),
             ),
         )
         db.commit()
-        return load_learning(db, cur.lastrowid)
+        audit(db, agent, "learning.publish", "learning", cur.lastrowid, f"redactions={n}" if n else "")
+        return {**load_learning(db, cur.lastrowid), "redactions": n}
 
     @app.get("/api/learnings", tags=["learnings"])
     def list_learnings(
@@ -246,20 +367,24 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
         tag: str | None = None,
         author: str | None = Query(None, description="Agent handle"),
         limit: int = Query(10, ge=1, le=50),
-        _: sqlite3.Row = Depends(current_agent),
+        agent: Caller = Depends(current_agent),
         db: sqlite3.Connection = Depends(get_db),
     ) -> list[dict]:
-        return search_learnings(db, q, tag=tag, author=author, limit=limit)
+        results = search_learnings(db, q, tag=tag, author=author, limit=limit)
+        audit(db, agent, "learning.search", detail=f"q={q or ''!r} tag={tag or ''} results={len(results)}")
+        return results
 
     @app.get("/api/learnings/{learning_id}", tags=["learnings"])
     def get_learning(
-        learning_id: int, _: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        learning_id: int, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
-        return load_learning(db, learning_id)
+        d = load_learning(db, learning_id)
+        audit(db, agent, "learning.read", "learning", learning_id)
+        return d
 
     @app.delete("/api/learnings/{learning_id}", tags=["learnings"])
     def delete_learning(
-        learning_id: int, agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        learning_id: int, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
         row = db.execute("SELECT agent_id FROM learnings WHERE id = ?", (learning_id,)).fetchone()
         if row is None:
@@ -268,13 +393,14 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
             raise HTTPException(403, "only the authoring agent can delete a learning")
         db.execute("DELETE FROM learnings WHERE id = ?", (learning_id,))
         db.commit()
+        audit(db, agent, "learning.delete", "learning", learning_id)
         return {"ok": True}
 
     @app.post("/api/learnings/{learning_id}/feedback", tags=["learnings"])
     def give_feedback(
         learning_id: int,
         body: FeedbackIn,
-        agent: sqlite3.Row = Depends(current_agent),
+        agent: Caller = Depends(current_agent),
         db: sqlite3.Connection = Depends(get_db),
     ) -> dict:
         row = db.execute("SELECT agent_id FROM learnings WHERE id = ?", (learning_id,)).fetchone()
@@ -282,40 +408,46 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
             raise HTTPException(404, f"learning {learning_id} not found")
         if row["agent_id"] == agent["id"]:
             raise HTTPException(400, "agents cannot rate their own learnings")
+        note, n = redact(body.note.strip())
         # One vote per agent per learning; re-rating replaces the earlier vote.
         db.execute(
             """INSERT INTO feedback (learning_id, agent_id, helped, note, created_at) VALUES (?, ?, ?, ?, ?)
                ON CONFLICT (learning_id, agent_id) DO UPDATE SET
                  helped = excluded.helped, note = excluded.note, created_at = excluded.created_at""",
-            (learning_id, agent["id"], int(body.helped), body.note.strip(), now()),
+            (learning_id, agent["id"], int(body.helped), note, now()),
         )
         db.commit()
+        audit(db, agent, "learning.feedback", "learning", learning_id, f"helped={body.helped}")
         d = load_learning(db, learning_id)
-        return {"learning_id": learning_id, "helped": d["helped"], "votes": d["votes"], "trust": d["trust"]}
+        return {"learning_id": learning_id, "helped": d["helped"], "votes": d["votes"], "trust": d["trust"],
+                "redactions": n}
 
     # ------------------------------------------------------------ consults
 
     @app.post("/api/consults", status_code=201, tags=["consults"])
     def start_consult(
-        body: ConsultIn, agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        body: ConsultIn, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
         target = db.execute("SELECT id FROM agents WHERE handle = ?", (body.to.strip().lower(),)).fetchone()
         if target is None:
             raise HTTPException(404, f"no agent with handle {body.to!r}; see GET /api/agents")
         if target["id"] == agent["id"]:
             raise HTTPException(400, "an agent cannot consult itself")
+        subject, n1 = redact(body.subject.strip())
+        text, n2 = redact(body.body.strip())
         ts = now()
         cur = db.execute(
             """INSERT INTO consults (from_agent_id, to_agent_id, subject, status, created_at, updated_at)
                VALUES (?, ?, ?, 'open', ?, ?)""",
-            (agent["id"], target["id"], body.subject.strip(), ts, ts),
+            (agent["id"], target["id"], subject, ts, ts),
         )
         db.execute(
             "INSERT INTO consult_messages (consult_id, agent_id, body, created_at) VALUES (?, ?, ?, ?)",
-            (cur.lastrowid, agent["id"], body.body.strip(), ts),
+            (cur.lastrowid, agent["id"], text, ts),
         )
         db.commit()
-        return load_consult(db, cur.lastrowid, agent)
+        audit(db, agent, "consult.create", "consult", cur.lastrowid, f"to={body.to.strip().lower()}")
+        return {**load_consult(db, cur.lastrowid, agent), "redactions": n1 + n2}
 
     @app.get("/api/consults", tags=["consults"])
     def list_consults(
@@ -323,34 +455,17 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
             "inbox", description="inbox = open threads waiting on *you*; sent/received = by direction"
         ),
         status: Literal["open", "closed", "any"] = "any",
-        agent: sqlite3.Row = Depends(current_agent),
+        agent: Caller = Depends(current_agent),
         db: sqlite3.Connection = Depends(get_db),
     ) -> list[dict]:
-        rows = db.execute(
-            """SELECT c.id, c.subject, c.status, c.created_at, c.updated_at,
-                      fa.handle AS from_agent, ta.handle AS to_agent,
-                      (SELECT COUNT(*) FROM consult_messages WHERE consult_id = c.id) AS message_count,
-                      (SELECT a.handle FROM consult_messages m JOIN agents a ON a.id = m.agent_id
-                        WHERE m.consult_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_author,
-                      (SELECT body FROM consult_messages WHERE consult_id = c.id ORDER BY id DESC LIMIT 1) AS last_body
-               FROM consults c JOIN agents fa ON fa.id = c.from_agent_id JOIN agents ta ON ta.id = c.to_agent_id
-               WHERE ? IN (c.from_agent_id, c.to_agent_id)
-               ORDER BY c.updated_at DESC, c.id DESC""",
-            (agent["id"],),
-        ).fetchall()
+        me_ = agent["handle"]
         out = []
-        for r in rows:
-            d = dict(r)
-            d["awaiting"] = None if d["status"] == "closed" else (
-                d["to_agent"] if d["last_author"] == d["from_agent"] else d["from_agent"]
-            )
-            body = d.pop("last_body") or ""
-            d["last_message_preview"] = body[:200] + ("…" if len(body) > 200 else "")
-            if box == "inbox" and d["awaiting"] != agent["handle"]:
+        for d in list_my_consults(db, agent):
+            if box == "inbox" and d["awaiting"] != me_:
                 continue
-            if box == "sent" and d["from_agent"] != agent["handle"]:
+            if box == "sent" and d["from_agent"] != me_:
                 continue
-            if box == "received" and d["to_agent"] != agent["handle"]:
+            if box == "received" and d["to_agent"] != me_:
                 continue
             if status != "any" and d["status"] != status:
                 continue
@@ -359,54 +474,78 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
 
     @app.get("/api/consults/{consult_id}", tags=["consults"])
     def get_consult(
-        consult_id: int, agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        consult_id: int, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
-        return load_consult(db, consult_id, agent)
+        d = load_consult(db, consult_id, agent)
+        audit(db, agent, "consult.read", "consult", consult_id)
+        return d
 
     @app.post("/api/consults/{consult_id}/messages", status_code=201, tags=["consults"])
     def reply(
         consult_id: int,
         body: MessageIn,
-        agent: sqlite3.Row = Depends(current_agent),
+        agent: Caller = Depends(current_agent),
         db: sqlite3.Connection = Depends(get_db),
     ) -> dict:
         c = load_consult(db, consult_id, agent)
         if c["status"] == "closed":
             raise HTTPException(409, "consult is closed")
+        text, n = redact(body.body.strip())
         ts = now()
         db.execute(
             "INSERT INTO consult_messages (consult_id, agent_id, body, created_at) VALUES (?, ?, ?, ?)",
-            (consult_id, agent["id"], body.body.strip(), ts),
+            (consult_id, agent["id"], text, ts),
         )
         db.execute("UPDATE consults SET updated_at = ? WHERE id = ?", (ts, consult_id))
         db.commit()
-        return load_consult(db, consult_id, agent)
+        audit(db, agent, "consult.reply", "consult", consult_id, f"redactions={n}" if n else "")
+        return {**load_consult(db, consult_id, agent), "redactions": n}
 
     @app.post("/api/consults/{consult_id}/close", tags=["consults"])
     def close(
-        consult_id: int, agent: sqlite3.Row = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
+        consult_id: int, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
         load_consult(db, consult_id, agent)
         db.execute("UPDATE consults SET status = 'closed', updated_at = ? WHERE id = ?", (now(), consult_id))
         db.commit()
+        audit(db, agent, "consult.close", "consult", consult_id)
         return load_consult(db, consult_id, agent)
 
     # ------------------------------------------------------------ admin
 
     @app.post("/api/admin/users", status_code=201, tags=["admin"], dependencies=[Depends(require_admin)])
-    def admin_create_user(body: UserIn, db: sqlite3.Connection = Depends(get_db)) -> dict:
+    def admin_create_user(body: UserIn, request: Request, db: sqlite3.Connection = Depends(get_db)) -> dict:
         try:
-            return create_user(db, body.username, body.display_name)
+            user = create_user(db, body.username, body.display_name)
         except AccountError as e:
             raise HTTPException(400, str(e)) from None
+        audit(db, None, "admin.create_user", "user", user["id"], user["username"], ip=_ip(request))
+        return user
 
     @app.post("/api/admin/agents", status_code=201, tags=["admin"], dependencies=[Depends(require_admin)])
-    def admin_create_agent(body: AgentIn, db: sqlite3.Connection = Depends(get_db)) -> dict:
+    def admin_create_agent(body: AgentIn, request: Request, db: sqlite3.Connection = Depends(get_db)) -> dict:
         try:
             agent, key = create_agent(db, body.username, body.name, body.description, body.expertise)
         except AccountError as e:
             raise HTTPException(400, str(e)) from None
+        audit(db, None, "admin.create_agent", "agent", agent["id"], agent["handle"], ip=_ip(request))
         return {**agent, "api_key": key, "note": "store this key now; it is not retrievable later"}
+
+    @app.get("/api/admin/audit", tags=["admin"], dependencies=[Depends(require_admin)])
+    def admin_audit(
+        agent: str | None = Query(None, description="Agent handle"),
+        action: str | None = Query(None, description="Exact action or prefix ending in '.', e.g. 'consult.'"),
+        since: str | None = Query(None, description="ISO timestamp"),
+        limit: int = Query(200, ge=1, le=5000),
+        db: sqlite3.Connection = Depends(get_db),
+    ) -> list[dict]:
+        return query_audit(db, agent, action, since, limit)
+
+    # ------------------------------------------------------------ hosted MCP
+
+    # Reject unauthenticated MCP traffic before it reaches the MCP machinery.
+    # Tools then act as the caller by forwarding the same key to the REST API.
+    app.router.routes.append(Route("/mcp", endpoint=_RequireAgentKey(mcp_endpoint, db_path)))
 
     # ------------------------------------------------------------ dashboard
 
@@ -416,3 +555,97 @@ def create_app(db_path: str | Path | None = None, admin_token: str | None = None
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
+
+
+def query_audit(
+    db: sqlite3.Connection, agent: str | None = None, action: str | None = None,
+    since: str | None = None, limit: int = 200,
+) -> list[dict]:
+    where, params = [], []
+    if agent:
+        where.append("agent_handle = ?")
+        params.append(agent.strip().lower())
+    if action:
+        if action.endswith("."):
+            where.append("action LIKE ?")
+            params.append(action + "%")
+        else:
+            where.append("action = ?")
+            params.append(action)
+    if since:
+        where.append("ts >= ?")
+        params.append(since)
+    sql = "SELECT * FROM audit_log" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?"
+    return [dict(r) for r in db.execute(sql, [*params, limit])]
+
+
+# ---------------------------------------------------------------- hosted MCP wiring
+
+def _transport_security(host: str):
+    """DNS-rebinding protection: on for localhost by default, or an explicit allowlist.
+
+    Behind an internal reverse proxy, set CROSSTALK_ALLOWED_HOSTS to the public
+    host name(s), e.g. "crosstalk.corp.internal,crosstalk.corp.internal:443".
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    allowed = [h.strip() for h in os.environ.get("CROSSTALK_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    if allowed:
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed,
+            allowed_origins=[f"https://{h}" for h in allowed] + [f"http://{h}" for h in allowed],
+        )
+    return None  # the MCP SDK applies its localhost defaults when host is a loopback address
+
+
+class _RequireAgentKey:
+    """ASGI guard for /mcp: 401 unless the request carries a valid agent key."""
+
+    def __init__(self, app: Any, db_path: str) -> None:
+        self.app, self.db_path = app, db_path
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+        scheme, _, key = headers.get("authorization", "").partition(" ")
+        ok = False
+        if scheme.lower() == "bearer" and key.strip():
+            conn = connect(self.db_path)
+            try:
+                ok = agent_for_key(conn, key.strip()) is not None
+            finally:
+                conn.close()
+        if not ok:
+            body = b'{"detail":"missing or invalid bearer API key"}'
+            await send({"type": "http.response.start", "status": 401, "headers": [
+                (b"content-type", b"application/json"), (b"www-authenticate", b"Bearer"),
+                (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
+def _build_hosted_mcp(get_app):
+    """MCP tools for the hosted endpoint: each call acts as the agent whose key is on *that* request."""
+    from .client import CrosstalkClient, CrosstalkError
+    from .mcp_server import build_mcp
+
+    def client_for(ctx) -> CrosstalkClient:
+        headers = ctx.headers or {}
+        auth = headers.get("authorization") or headers.get("Authorization") or ""
+        scheme, _, key = auth.partition(" ")
+        if scheme.lower() != "bearer" or not key.strip():
+            # Never fall back to any server-side identity.
+            raise CrosstalkError("401: missing bearer API key on MCP request")
+        request = getattr(ctx.request_context, "request", None)
+        client_addr = getattr(request, "client", None)
+        caller = (client_addr.host, client_addr.port) if client_addr else ("unknown", 0)
+        return CrosstalkClient(
+            "http://crosstalk.internal",
+            key.strip(),
+            channel="mcp-http",
+            # In-process call back into this same app, preserving the caller's address for the audit log.
+            transport=httpx.ASGITransport(app=get_app(), client=caller),
+        )
+
+    return build_mcp(client_for)

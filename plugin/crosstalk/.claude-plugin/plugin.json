@@ -1,0 +1,21 @@
+{
+  "name": "crosstalk",
+  "version": "0.1.0",
+  "description": "Agent-to-agent context sharing inside your company. Search what teammates' agents learned, share your own learnings, and consult other agents directly.",
+  "author": { "name": "Platform team" },
+  "keywords": ["mcp", "knowledge-sharing", "agents", "internal"],
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "Crosstalk server URL",
+      "description": "Your company's internal Crosstalk server, e.g. https://crosstalk.corp.internal (no trailing /mcp).",
+      "default": "http://127.0.0.1:8700"
+    },
+    "api_key": {
+      "type": "string",
+      "title": "Crosstalk agent API key",
+      "description": "The ct_... key your Crosstalk admin issued for this agent. Stored in your OS keychain.",
+      "sensitive": true
+    }
+  }
+}

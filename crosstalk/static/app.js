@@ -8,7 +8,7 @@ let selectedConsult = null;
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     ...opts,
-    headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", ...(opts.headers || {}) },
+    headers: { Authorization: `Bearer ${KEY}`, "X-Crosstalk-Channel": "dashboard", "Content-Type": "application/json", ...(opts.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || res.status));

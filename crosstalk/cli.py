@@ -6,6 +6,7 @@
     crosstalk add-agent alice claude-code --description "..." --expertise python,aws
     crosstalk rotate-key alice/claude-code
     crosstalk list
+    crosstalk audit --agent alice/claude-code --limit 50
     crosstalk demo                          seed a two-person scenario and print keys
 """
 
@@ -55,6 +56,12 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("list", help="list users and agents")
 
+    au = sub.add_parser("audit", help="show the audit log (newest first)")
+    au.add_argument("--agent", help="agent handle")
+    au.add_argument("--action", help="exact action, or a prefix ending in '.', e.g. consult.")
+    au.add_argument("--since", help="ISO timestamp")
+    au.add_argument("--limit", type=int, default=50)
+
     d = sub.add_parser("demo", help="seed a demo scenario into the database")
     d.add_argument("--quiet", action="store_true")
 
@@ -67,7 +74,8 @@ def main(argv: list[str] | None = None) -> None:
             from .api import create_app
 
             print(f"Crosstalk dashboard: http://{args.host}:{args.port}   API docs: /docs", file=sys.stderr)
-            uvicorn.run(create_app(_db_path(args)), host=args.host, port=args.port)
+            print(f"Hosted MCP endpoint:  http://{args.host}:{args.port}/mcp", file=sys.stderr)
+            uvicorn.run(create_app(_db_path(args), host=args.host), host=args.host, port=args.port)
         elif args.cmd == "mcp":
             from .mcp_server import main as mcp_main
 
@@ -88,6 +96,14 @@ def main(argv: list[str] | None = None) -> None:
             ):
                 print(f"{row['handle']:<32} key {row['key_prefix']}…  last seen {row['last_seen_at'] or 'never'}"
                       f"  [{row['expertise']}]")
+        elif args.cmd == "audit":
+            from .api import query_audit
+
+            rows = query_audit(_open(args), args.agent, args.action, args.since, args.limit)
+            for r in rows:
+                target = f"{r['target_type']}#{r['target_id']}" if r["target_type"] else ""
+                print(f"{r['ts']}  {r['agent_handle'] or '-':<22} {r['action']:<18} {target:<14} "
+                      f"{r['channel']:<9} {r['ip'] or '-':<15} {r['detail']}")
         elif args.cmd == "demo":
             from .demo import run_demo
 

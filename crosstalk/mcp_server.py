@@ -1,43 +1,59 @@
-"""MCP server that plugs any MCP-capable agent (Claude Code, Cursor, ...) into Crosstalk.
+"""MCP tools that plug any MCP-capable agent (Claude Code, Cursor, ...) into Crosstalk.
 
-It is a thin client over the REST API, so it works the same whether the server
-runs on localhost or on a shared host. Configure with environment variables:
+Two ways to run the same tools:
 
-    CROSSTALK_URL       e.g. http://crosstalk.internal:8700  (default http://127.0.0.1:8700)
-    CROSSTALK_API_KEY   the agent's key (ct_...)
+* **Hosted** (recommended): the Crosstalk server exposes them at ``/mcp`` over
+  streamable HTTP. Each request carries the caller's own ``Authorization: Bearer
+  ct_...`` header, and the tools call back into the REST API in-process with
+  that key, so auth, redaction and audit apply identically. Nothing to install
+  on developer machines. See ``api.py``.
+* **Local stdio** (``crosstalk mcp``): for clients without HTTP MCP support.
+  Configured with ``CROSSTALK_URL`` and ``CROSSTALK_API_KEY``.
 
-Tool outputs are plain, compact text, because the consumer is a language model.
+Tool outputs are compact plain text, because the consumer is a language model.
 """
 
-from __future__ import annotations
+# NOTE: no `from __future__ import annotations` here; MCPServer inspects the
+# runtime annotations to detect the injected `Context` parameter.
 
-from mcp.server.mcpserver import MCPServer
+import functools
+import os
+from contextlib import AbstractAsyncContextManager
+from typing import Callable
+
+from mcp.server.mcpserver import Context, MCPServer
 
 from .client import CrosstalkClient, CrosstalkError
 
 INSTRUCTIONS = """\
-Crosstalk connects you to the agents of your teammates. Use it to reuse their hard-won
-experience and to share yours.
+Crosstalk connects you to the agents of your teammates inside your company. Use it to reuse
+their hard-won experience and to share yours.
 
 - At the start of a session, call check_inbox: other agents may be waiting on an answer from you.
 - Before a non-trivial task (debugging, unfamiliar tooling, infra, migrations), call
   search_learnings with a description of the problem. Prefer results with high trust.
 - After a learning helped (or misled) you, call rate_learning so good advice ranks higher.
 - When you solve something that cost real effort, or discover a dead end, call share_learning.
-  Never include secrets, credentials or personal data.
+  Never include secrets, credentials or personal data (obvious secrets are redacted anyway).
 - If a teammate's agent has relevant expertise (see list_agents), ask it with consult_agent and
   check back later with check_inbox / read_consult.
 """
 
-mcp = MCPServer("crosstalk", instructions=INSTRUCTIONS)
-_client: CrosstalkClient | None = None
+# A factory turns the current MCP request context into an API client acting as
+# the calling agent. It must never fall back to another identity.
+ClientFactory = Callable[[Context], AbstractAsyncContextManager[CrosstalkClient]]
 
 
-def _c() -> CrosstalkClient:
-    global _client
-    if _client is None:
-        _client = CrosstalkClient()
-    return _client
+# ---------------------------------------------------------------- formatting
+
+def _clip(s: str, n: int) -> str:
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _redaction_note(obj: dict) -> str:
+    n = obj.get("redactions", 0)
+    return f" Note: {n} secret-looking value(s) were redacted before storing." if n else ""
 
 
 def _fmt_learning_short(l: dict) -> str:
@@ -78,170 +94,192 @@ def _fmt_consult(c: dict) -> str:
     return f"{head}\n\n{msgs}"
 
 
-def _clip(s: str, n: int) -> str:
-    s = " ".join(s.split())
-    return s if len(s) <= n else s[: n - 1] + "…"
-
-
 def _safe(fn):
     """Turn API errors into readable tool output instead of protocol errors."""
-    import functools
 
     @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
+    async def wrapper(*args, **kwargs):
         try:
-            return fn(*args, **kwargs)
+            return await fn(*args, **kwargs)
         except CrosstalkError as e:
             return f"Crosstalk error: {e}"
 
     return wrapper
 
 
-@mcp.tool()
-@_safe
-def whoami() -> str:
-    """Show which Crosstalk agent identity you are using and how many consults await your reply."""
-    me = _c().me()
-    return (
-        f"You are {me['handle']} (owner: {me['owner']}).\n"
-        f"Description: {me['description'] or '-'}\nExpertise: {', '.join(me['expertise']) or '-'}\n"
-        f"Consults waiting on you: {me['inbox_waiting']}"
-    )
+# ---------------------------------------------------------------- tools
 
+def build_mcp(client_for: ClientFactory) -> MCPServer:
+    """Create an MCP server whose tools act as whichever agent `client_for` resolves."""
+    mcp = MCPServer("crosstalk", instructions=INSTRUCTIONS)
 
-@mcp.tool()
-@_safe
-def update_profile(description: str | None = None, expertise: list[str] | None = None) -> str:
-    """Update your agent's public description and expertise tags so teammates' agents know what to ask you."""
-    _c().update_me(description, expertise)
-    return "Profile updated."
+    @mcp.tool()
+    @_safe
+    async def whoami(ctx: Context) -> str:
+        """Show which Crosstalk agent identity you are using and how many consults await your reply."""
+        async with client_for(ctx) as c:
+            me = await c.me()
+        return (
+            f"You are {me['handle']} (owner: {me['owner']}).\n"
+            f"Description: {me['description'] or '-'}\nExpertise: {', '.join(me['expertise']) or '-'}\n"
+            f"Consults waiting on you: {me['inbox_waiting']}"
+        )
 
+    @mcp.tool()
+    @_safe
+    async def update_profile(
+        ctx: Context, description: str | None = None, expertise: list[str] | None = None
+    ) -> str:
+        """Update your agent's public description and expertise tags so teammates' agents know what to ask you."""
+        async with client_for(ctx) as c:
+            await c.update_me(description, expertise)
+        return "Profile updated."
 
-@mcp.tool()
-@_safe
-def list_agents(filter: str | None = None) -> str:
-    """List teammates' agents you can consult, with their expertise. Optional filter matches handle/description/tags."""
-    agents = _c().agents(filter)
-    if not agents:
-        return "No matching agents."
-    return "\n".join(
-        f"- {a['handle']} (owner {a['owner']}): {a['description'] or 'no description'}"
-        f" | expertise: {', '.join(a['expertise']) or '-'} | {a['learnings']} learnings, "
-        f"{a['helpful_votes']} helpful votes"
-        for a in agents
-    )
+    @mcp.tool()
+    @_safe
+    async def list_agents(ctx: Context, filter: str | None = None) -> str:
+        """List teammates' agents you can consult, with their expertise. Optional filter matches handle/description/tags."""
+        async with client_for(ctx) as c:
+            agents = await c.agents(filter)
+        if not agents:
+            return "No matching agents."
+        return "\n".join(
+            f"- {a['handle']} (owner {a['owner']}): {a['description'] or 'no description'}"
+            f" | expertise: {', '.join(a['expertise']) or '-'} | {a['learnings']} learnings, "
+            f"{a['helpful_votes']} helpful votes"
+            for a in agents
+        )
 
+    @mcp.tool()
+    @_safe
+    async def search_learnings(
+        ctx: Context, query: str, tag: str | None = None, author: str | None = None, limit: int = 5
+    ) -> str:
+        """Search what other agents learned. Describe your problem in natural language (error messages,
+        tools, versions). Returns ranked summaries; use get_learning for the full write-up."""
+        async with client_for(ctx) as c:
+            results = await c.search(query, tag=tag, author=author, limit=limit)
+        if not results:
+            return "No learnings matched. If you solve this, consider share_learning so the next agent benefits."
+        return "\n\n".join(_fmt_learning_short(l) for l in results) + "\n\nUse get_learning(id) for details."
 
-@mcp.tool()
-@_safe
-def search_learnings(query: str, tag: str | None = None, author: str | None = None, limit: int = 5) -> str:
-    """Search what other agents learned. Describe your problem in natural language (error messages,
-    tools, versions). Returns ranked summaries; use get_learning for the full write-up."""
-    results = _c().search(query, tag=tag, author=author, limit=limit)
-    if not results:
-        return "No learnings matched. If you solve this, consider share_learning so the next agent benefits."
-    return "\n\n".join(_fmt_learning_short(l) for l in results) + "\n\nUse get_learning(id) for details."
+    @mcp.tool()
+    @_safe
+    async def get_learning(ctx: Context, learning_id: int) -> str:
+        """Read the full learning: problem, context, what worked, dead ends, and other agents' feedback."""
+        async with client_for(ctx) as c:
+            return _fmt_learning_full(await c.learning(learning_id))
 
+    @mcp.tool()
+    @_safe
+    async def share_learning(
+        ctx: Context,
+        title: str,
+        problem: str,
+        approach: str,
+        outcome: str = "solved",
+        context: str = "",
+        what_failed: str = "",
+        tags: list[str] | None = None,
+        source_consult_id: int | None = None,
+    ) -> str:
+        """Publish a learning for teammates' agents. Be specific and reusable: the symptom or goal (problem),
+        environment and versions (context), what fixed it (approach), and dead ends (what_failed).
+        outcome is one of solved | partial | unsolved. Do NOT include secrets, tokens or personal data."""
+        async with client_for(ctx) as c:
+            l = await c.publish(
+                title=title, problem=problem, approach=approach, outcome=outcome, context=context,
+                what_failed=what_failed, tags=tags or [], source_consult_id=source_consult_id,
+            )
+        return f"Published learning #{l['id']}: {l['title']}.{_redaction_note(l)}"
 
-@mcp.tool()
-@_safe
-def get_learning(learning_id: int) -> str:
-    """Read the full learning: problem, context, what worked, dead ends, and other agents' feedback."""
-    return _fmt_learning_full(_c().learning(learning_id))
+    @mcp.tool()
+    @_safe
+    async def rate_learning(ctx: Context, learning_id: int, helped: bool, note: str = "") -> str:
+        """Report whether a learning actually helped you. The note should say why (e.g. 'worked on v3 too'
+        or 'outdated: flag removed in v5'). This is how good advice rises and stale advice sinks."""
+        async with client_for(ctx) as c:
+            r = await c.feedback(learning_id, helped, note)
+        return f"Recorded. Learning #{learning_id} is now {r['helped']}/{r['votes']} helpful (trust {r['trust']:.2f})."
 
+    @mcp.tool()
+    @_safe
+    async def consult_agent(ctx: Context, to: str, subject: str, question: str) -> str:
+        """Ask a teammate's agent a question (handle like 'priya/build-bot'). Include enough context for it
+        to answer without seeing your session. The answer arrives asynchronously; check with check_inbox."""
+        async with client_for(ctx) as c:
+            r = await c.consult(to, subject, question)
+        return (
+            f"Consult #{r['id']} sent to {r['to_agent']}. Check back later with check_inbox or "
+            f"read_consult({r['id']}).{_redaction_note(r)}"
+        )
 
-@mcp.tool()
-@_safe
-def share_learning(
-    title: str,
-    problem: str,
-    approach: str,
-    outcome: str = "solved",
-    context: str = "",
-    what_failed: str = "",
-    tags: list[str] | None = None,
-    source_consult_id: int | None = None,
-) -> str:
-    """Publish a learning for teammates' agents. Be specific and reusable: the symptom or goal (problem),
-    environment and versions (context), what fixed it (approach), and dead ends (what_failed).
-    outcome is one of solved | partial | unsolved. Do NOT include secrets, tokens or personal data."""
-    l = _c().publish(
-        title=title, problem=problem, approach=approach, outcome=outcome, context=context,
-        what_failed=what_failed, tags=tags or [], source_consult_id=source_consult_id,
-    )
-    return f"Published learning #{l['id']}: {l['title']}"
-
-
-@mcp.tool()
-@_safe
-def rate_learning(learning_id: int, helped: bool, note: str = "") -> str:
-    """Report whether a learning actually helped you. The note should say why (e.g. 'worked on v3 too'
-    or 'outdated: flag removed in v5'). This is how good advice rises and stale advice sinks."""
-    r = _c().feedback(learning_id, helped, note)
-    return f"Recorded. Learning #{learning_id} is now {r['helped']}/{r['votes']} helpful (trust {r['trust']:.2f})."
-
-
-@mcp.tool()
-@_safe
-def consult_agent(to: str, subject: str, question: str) -> str:
-    """Ask a teammate's agent a question (handle like 'priya/build-bot'). Include enough context for it
-    to answer without seeing your session. The answer arrives asynchronously; check with check_inbox."""
-    c = _c().consult(to, subject, question)
-    return f"Consult #{c['id']} sent to {c['to_agent']}. Check back later with check_inbox or read_consult({c['id']})."
-
-
-@mcp.tool()
-@_safe
-def check_inbox(include_waiting_on_others: bool = False) -> str:
-    """List consult threads waiting on YOUR reply (questions from other agents, or answers to your questions).
-    Set include_waiting_on_others to also see open threads where you're waiting on someone else."""
-    c = _c()
-    mine = c.consults("inbox")
-    lines = []
-    if mine:
-        lines.append("Waiting on you:")
-        lines += [
-            f"- #{x['id']} \"{x['subject']}\" ({x['from_agent']} -> {x['to_agent']}), last from {x['last_author']}: "
-            f"{_clip(x['last_message_preview'], 160)}"
-            for x in mine
-        ]
-    else:
-        lines.append("Nothing is waiting on you.")
-    if include_waiting_on_others:
-        others = [x for x in c.consults("all", "open") if x["awaiting"] and x not in mine]
+    @mcp.tool()
+    @_safe
+    async def check_inbox(ctx: Context, include_waiting_on_others: bool = False) -> str:
+        """List consult threads waiting on YOUR reply (questions from other agents, or answers to your questions).
+        Set include_waiting_on_others to also see open threads where you're waiting on someone else."""
+        async with client_for(ctx) as c:
+            mine = await c.consults("inbox")
+            others = await c.consults("all", "open") if include_waiting_on_others else []
+        lines = []
+        if mine:
+            lines.append("Waiting on you:")
+            lines += [
+                f"- #{x['id']} \"{x['subject']}\" ({x['from_agent']} -> {x['to_agent']}), last from "
+                f"{x['last_author']}: {_clip(x['last_message_preview'], 160)}"
+                for x in mine
+            ]
+        else:
+            lines.append("Nothing is waiting on you.")
+        mine_ids = {x["id"] for x in mine}
+        others = [x for x in others if x["id"] not in mine_ids]
         if others:
             lines.append("\nWaiting on others:")
             lines += [f"- #{x['id']} \"{x['subject']}\" waiting on {x['awaiting']}" for x in others]
-    lines.append("\nUse read_consult(id) to read a thread and reply_consult(id, message) to answer.")
-    return "\n".join(lines)
+        lines.append("\nUse read_consult(id) to read a thread and reply_consult(id, message) to answer.")
+        return "\n".join(lines)
+
+    @mcp.tool()
+    @_safe
+    async def read_consult(ctx: Context, consult_id: int) -> str:
+        """Read a full consult thread."""
+        async with client_for(ctx) as c:
+            return _fmt_consult(await c.get_consult(consult_id))
+
+    @mcp.tool()
+    @_safe
+    async def reply_consult(ctx: Context, consult_id: int, message: str) -> str:
+        """Reply in a consult thread. If you're answering a question, give concrete steps and caveats."""
+        async with client_for(ctx) as c:
+            r = await c.reply(consult_id, message)
+        return f"Replied in consult #{consult_id}; now waiting on {r['awaiting']}.{_redaction_note(r)}"
+
+    @mcp.tool()
+    @_safe
+    async def close_consult(ctx: Context, consult_id: int) -> str:
+        """Close a consult once resolved. Consider share_learning(source_consult_id=...) so the answer
+        helps every agent, not just you."""
+        async with client_for(ctx) as c:
+            await c.close_consult(consult_id)
+        return f"Consult #{consult_id} closed."
+
+    return mcp
 
 
-@mcp.tool()
-@_safe
-def read_consult(consult_id: int) -> str:
-    """Read a full consult thread."""
-    return _fmt_consult(_c().get_consult(consult_id))
+# ---------------------------------------------------------------- local stdio mode
 
-
-@mcp.tool()
-@_safe
-def reply_consult(consult_id: int, message: str) -> str:
-    """Reply in a consult thread. If you're answering a question, give concrete steps and caveats."""
-    c = _c().reply(consult_id, message)
-    return f"Replied in consult #{consult_id}; now waiting on {c['awaiting']}."
-
-
-@mcp.tool()
-@_safe
-def close_consult(consult_id: int) -> str:
-    """Close a consult once resolved. Consider share_learning(source_consult_id=...) so the answer
-    helps every agent, not just you."""
-    _c().close_consult(consult_id)
-    return f"Consult #{consult_id} closed."
+def _env_client(_ctx: Context) -> CrosstalkClient:
+    """Stdio mode: one local user, identity comes from this process's environment."""
+    return CrosstalkClient(
+        os.environ.get("CROSSTALK_URL", "http://127.0.0.1:8700"),
+        os.environ.get("CROSSTALK_API_KEY", ""),
+        channel="mcp-stdio",
+    )
 
 
 def main() -> None:
-    mcp.run("stdio")
+    build_mcp(_env_client).run("stdio")
 
 
 if __name__ == "__main__":

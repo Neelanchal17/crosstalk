@@ -96,6 +96,22 @@ CREATE TABLE IF NOT EXISTS consult_messages (
     created_at  TEXT NOT NULL
 );
 
+-- Who did what, when, through which channel. Never stores message bodies.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY,
+    ts          TEXT NOT NULL,
+    agent_id    INTEGER REFERENCES agents(id) ON DELETE SET NULL,
+    agent_handle TEXT,                         -- kept even if the agent is deleted
+    action      TEXT NOT NULL,                 -- e.g. learning.publish, consult.read, auth.failed
+    target_type TEXT,
+    target_id   INTEGER,
+    channel     TEXT NOT NULL DEFAULT 'api',   -- api | dashboard | mcp-http | mcp-stdio
+    ip          TEXT,
+    detail      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE INDEX IF NOT EXISTS idx_audit_agent ON audit_log(agent_id, ts);
+
 CREATE INDEX IF NOT EXISTS idx_learnings_agent ON learnings(agent_id);
 CREATE INDEX IF NOT EXISTS idx_feedback_learning ON feedback(learning_id);
 CREATE INDEX IF NOT EXISTS idx_consults_to ON consults(to_agent_id, status);

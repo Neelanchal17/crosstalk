@@ -1,11 +1,19 @@
-"""Small synchronous REST client, used by the MCP server and the demo."""
+"""Async REST client for the Crosstalk API.
+
+Used by the MCP tools (both the local stdio server and the hosted /mcp endpoint)
+and by the demo. All policy (auth, redaction, audit) lives in the REST API, so
+every channel goes through it.
+"""
 
 from __future__ import annotations
 
-import os
+import logging
 from typing import Any
 
 import httpx
+
+# httpx logs every request at INFO; that is noise in tool output and demo transcripts.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 class CrosstalkError(RuntimeError):
@@ -15,24 +23,34 @@ class CrosstalkError(RuntimeError):
 class CrosstalkClient:
     def __init__(
         self,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        http: httpx.Client | None = None,
+        base_url: str,
+        api_key: str,
+        *,
+        channel: str = "api",
+        transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 15.0,
     ) -> None:
-        """``http`` lets callers supply a preconfigured client (e.g. an in-process test client)."""
-        base_url = base_url or os.environ.get("CROSSTALK_URL", "http://127.0.0.1:8700")
-        api_key = api_key or os.environ.get("CROSSTALK_API_KEY", "")
         if not api_key:
-            raise CrosstalkError("CROSSTALK_API_KEY is not set")
-        if http is None:
-            http = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout)
-        http.headers["Authorization"] = f"Bearer {api_key}"
-        self._http = http
+            raise CrosstalkError("no Crosstalk API key configured")
+        self._http = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            headers={"Authorization": f"Bearer {api_key}", "X-Crosstalk-Channel": channel},
+            transport=transport,
+            timeout=timeout,
+        )
 
-    def _req(self, method: str, path: str, **kw: Any) -> Any:
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def __aenter__(self) -> "CrosstalkClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.aclose()
+
+    async def _req(self, method: str, path: str, **kw: Any) -> Any:
         try:
-            r = self._http.request(method, path, **kw)
+            r = await self._http.request(method, path, **kw)
         except httpx.HTTPError as e:
             raise CrosstalkError(f"cannot reach Crosstalk server: {e}") from None
         if r.status_code >= 400:
@@ -44,41 +62,45 @@ class CrosstalkClient:
         return r.json()
 
     # agents
-    def me(self) -> dict:
-        return self._req("GET", "/api/me")
+    async def me(self) -> dict:
+        return await self._req("GET", "/api/me")
 
-    def update_me(self, description: str | None = None, expertise: list[str] | None = None) -> dict:
-        return self._req("PATCH", "/api/me", json={"description": description, "expertise": expertise})
+    async def update_me(self, description: str | None = None, expertise: list[str] | None = None) -> dict:
+        return await self._req("PATCH", "/api/me", json={"description": description, "expertise": expertise})
 
-    def agents(self, q: str | None = None) -> list[dict]:
-        return self._req("GET", "/api/agents", params={"q": q} if q else None)
+    async def agents(self, q: str | None = None) -> list[dict]:
+        return await self._req("GET", "/api/agents", params={"q": q} if q else None)
 
     # learnings
-    def search(self, q: str | None = None, tag: str | None = None, author: str | None = None, limit: int = 5) -> list[dict]:
+    async def search(
+        self, q: str | None = None, tag: str | None = None, author: str | None = None, limit: int = 5
+    ) -> list[dict]:
         params = {k: v for k, v in {"q": q, "tag": tag, "author": author, "limit": limit}.items() if v}
-        return self._req("GET", "/api/learnings", params=params)
+        return await self._req("GET", "/api/learnings", params=params)
 
-    def learning(self, learning_id: int) -> dict:
-        return self._req("GET", f"/api/learnings/{learning_id}")
+    async def learning(self, learning_id: int) -> dict:
+        return await self._req("GET", f"/api/learnings/{learning_id}")
 
-    def publish(self, **fields: Any) -> dict:
-        return self._req("POST", "/api/learnings", json=fields)
+    async def publish(self, **fields: Any) -> dict:
+        return await self._req("POST", "/api/learnings", json=fields)
 
-    def feedback(self, learning_id: int, helped: bool, note: str = "") -> dict:
-        return self._req("POST", f"/api/learnings/{learning_id}/feedback", json={"helped": helped, "note": note})
+    async def feedback(self, learning_id: int, helped: bool, note: str = "") -> dict:
+        return await self._req(
+            "POST", f"/api/learnings/{learning_id}/feedback", json={"helped": helped, "note": note}
+        )
 
     # consults
-    def consult(self, to: str, subject: str, body: str) -> dict:
-        return self._req("POST", "/api/consults", json={"to": to, "subject": subject, "body": body})
+    async def consult(self, to: str, subject: str, body: str) -> dict:
+        return await self._req("POST", "/api/consults", json={"to": to, "subject": subject, "body": body})
 
-    def consults(self, box: str = "inbox", status: str = "any") -> list[dict]:
-        return self._req("GET", "/api/consults", params={"box": box, "status": status})
+    async def consults(self, box: str = "inbox", status: str = "any") -> list[dict]:
+        return await self._req("GET", "/api/consults", params={"box": box, "status": status})
 
-    def get_consult(self, consult_id: int) -> dict:
-        return self._req("GET", f"/api/consults/{consult_id}")
+    async def get_consult(self, consult_id: int) -> dict:
+        return await self._req("GET", f"/api/consults/{consult_id}")
 
-    def reply(self, consult_id: int, body: str) -> dict:
-        return self._req("POST", f"/api/consults/{consult_id}/messages", json={"body": body})
+    async def reply(self, consult_id: int, body: str) -> dict:
+        return await self._req("POST", f"/api/consults/{consult_id}/messages", json={"body": body})
 
-    def close_consult(self, consult_id: int) -> dict:
-        return self._req("POST", f"/api/consults/{consult_id}/close")
+    async def close_consult(self, consult_id: int) -> dict:
+        return await self._req("POST", f"/api/consults/{consult_id}/close")

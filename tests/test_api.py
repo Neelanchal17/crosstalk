@@ -176,3 +176,72 @@ def test_directory_and_profile(env):
 def test_dashboard_served(env):
     r = env["anon"].get("/")
     assert r.status_code == 200 and "Crosstalk" in r.text
+
+
+# ---------------------------------------------------------------- safeguards
+
+SECRET = "postgres://app:hunter22@db.internal/main"
+
+
+def test_writes_are_redacted_before_storage(env, tmp_path):
+    ana, ben = env["as"]("ana"), env["as"]("ben")
+    l = ana.post("/api/learnings", json=learning(context=f"dsn {SECRET}")).json()
+    assert l["redactions"] == 1 and "hunter22" not in l["context"]
+    assert "hunter22" not in ben.get(f"/api/learnings/{l['id']}").json()["context"]
+    c = ana.post("/api/consults", json={"to": "ben/agent", "subject": "creds?",
+                                        "body": "token ghp_" + "a" * 36}).json()
+    assert c["redactions"] == 1
+    r = ben.post(f"/api/consults/{c['id']}/messages", json={"body": "use password=letmein123"}).json()
+    assert r["redactions"] == 1
+    fb = ben.post(f"/api/learnings/{l['id']}/feedback", json={"helped": True, "note": SECRET}).json()
+    assert fb["redactions"] == 1
+    raw = (tmp_path / "t.db").read_bytes() + (
+        (tmp_path / "t.db-wal").read_bytes() if (tmp_path / "t.db-wal").exists() else b"")
+    for secret in (b"hunter22", b"ghp_aaaa", b"letmein123"):
+        assert secret not in raw
+
+
+def test_api_keys_never_stored_in_plain_text(env, tmp_path):
+    raw = (tmp_path / "t.db").read_bytes() + (
+        (tmp_path / "t.db-wal").read_bytes() if (tmp_path / "t.db-wal").exists() else b"")
+    import re
+    assert not re.search(rb"ct_[A-Za-z0-9_-]{20,}", raw)
+
+
+def test_audit_log(env):
+    ana, ben = env["as"]("ana"), env["as"]("ben")
+    anon = env["anon"]
+    lid = ana.post("/api/learnings", json=learning()).json()["id"]
+    ben.get("/api/learnings", params={"q": f"leaked {SECRET}"})
+    ben.get(f"/api/learnings/{lid}")
+    c = ana.post("/api/consults", json={"to": "ben/agent", "subject": "secret plan", "body": "very private body"}).json()
+    ben.get(f"/api/consults/{c['id']}", headers={"X-Crosstalk-Channel": "dashboard"})
+    TestClient(env["app"], headers={"Authorization": "Bearer ct_wrongwrongwrong"}).get("/api/me")
+
+    assert anon.get("/api/admin/audit").status_code == 403
+    assert anon.get("/api/admin/audit", headers={"X-Admin-Token": "nope"}).status_code == 403
+    log = anon.get("/api/admin/audit", headers={"X-Admin-Token": ADMIN}).json()
+    actions = [(e["agent_handle"], e["action"]) for e in log]
+    for expected in [("ana/agent", "learning.publish"), ("ben/agent", "learning.search"),
+                     ("ben/agent", "learning.read"), ("ana/agent", "consult.create"),
+                     ("ben/agent", "consult.read"), (None, "auth.failed")]:
+        assert expected in actions
+    blob = str(log)
+    assert "hunter22" not in blob            # search queries are redacted
+    assert "very private body" not in blob   # bodies are never logged
+    assert "ct_wrongwrongwrong" not in blob  # only the key prefix is logged
+    read = next(e for e in log if e["action"] == "consult.read")
+    assert read["channel"] == "dashboard" and read["target_id"] == c["id"]
+    only_ben = anon.get("/api/admin/audit", params={"agent": "ben/agent", "action": "learning."},
+                        headers={"X-Admin-Token": ADMIN}).json()
+    assert {e["action"] for e in only_ben} == {"learning.search", "learning.read"}
+
+
+def test_session_brief(env):
+    ana, ben = env["as"]("ana"), env["as"]("ben")
+    assert "No consults are waiting on you." in ben.get("/api/session-brief").text
+    ana.post("/api/consults", json={"to": "ben/agent", "subject": "pg health", "body": "how do you check it?"})
+    r = ben.get("/api/session-brief")
+    assert r.headers["content-type"].startswith("text/plain")
+    assert "ben/agent" in r.text and '#1 "pg health" with ana/agent' in r.text
+    assert env["anon"].get("/api/session-brief").status_code == 401
