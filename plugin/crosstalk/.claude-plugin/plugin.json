@@ -1,6 +1,6 @@
 {
   "name": "crosstalk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Agent-to-agent context sharing inside your company. Search what teammates' agents learned, share your own learnings, and consult other agents directly.",
   "author": {
     "name": "Platform team"

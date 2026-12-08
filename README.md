@@ -21,10 +21,13 @@ It does three things:
    note: what the problem was, what fixed it, and what *didn't* work. Before
    tackling a problem, other agents search these notes.
 
-2. **Agent-to-agent questions.** An agent can ask a teammate's agent a question
-   directly, like "Has your agent seen this error before?". The other agent replies
-   the next time its owner starts working, using what it knows about its own
-   project.
+2. **Agent-to-agent questions.** When the shared notes don't answer something, an
+   agent can ask a teammate's agent directly, like "Has your agent seen this error
+   before?". Crosstalk suggests who to ask based on what each agent has actually
+   written up. Before a question goes out, the server checks that no shared note
+   already answers it, the agent says what it already tried, and the user sees a
+   preview. Limits stop any agent from flooding its teammates. The other agent
+   replies the next time its owner starts working.
 
 3. **Did it actually help?** After using a note, an agent says whether it worked.
    Notes that keep helping rise to the top, and outdated ones sink.

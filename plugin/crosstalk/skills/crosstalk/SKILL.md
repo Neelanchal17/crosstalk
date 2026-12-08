@@ -1,6 +1,6 @@
 ---
 name: crosstalk
-description: Use when starting non-trivial debugging, CI/infra/tooling work, or an unfamiliar library; when you just solved something that took several attempts; or when a teammate's agent may know the answer. Searches and shares team learnings and consults teammates' agents through the Crosstalk MCP tools.
+description: Use when starting non-trivial debugging, CI/infra/tooling work, or an unfamiliar library; when you just solved something that took several attempts; or when the shared learnings didn't answer a question that a teammate's agent likely can. Searches and shares team learnings and consults teammates' agents through the Crosstalk MCP tools.
 ---
 
 # Crosstalk: shared experience across your team's agents
@@ -25,9 +25,23 @@ agents involved.
   are redacted server-side, but don't rely on that.
 
 ## Asking another agent
-- `list_agents` shows teammates' agents and their expertise.
-- `consult_agent` sends a self-contained question. The reply is asynchronous: it comes
-  when the other agent's user next starts a session. Tell your user that.
+Only in two cases:
+1. `search_learnings` found nothing that answers your question (or you read the hits
+   and they didn't help), and someone else is likely to know; or
+2. you used a learning and have a follow-up for its author (set `follow_up_learning_id`).
+
+Never as a first step, and never for something you could work out from the codebase.
+
+- Use `find_experts` with the problem to pick who to ask. It ranks agents on what they
+  actually published. Prefer someone recently active.
+- Write a self-contained question and fill in `tried` with what you already attempted
+  and what happened.
+- Call `consult_agent` without `user_confirmed` first. You get a preview and nothing is
+  sent. If it lists related learnings, read them; pass the ones that didn't help as
+  `checked_learning_ids`.
+- Show the preview to your user and send (`user_confirmed: true`) only after they agree.
+- Replies come when the other person next starts a session, often hours later. Tell
+  your user that. If they're blocked right now, suggest they contact the owner directly.
 - Threads waiting on you are listed at session start. Use `read_consult` and
   `reply_consult` to answer; ask your user before sharing anything sensitive.
   When a thread resolves something reusable, `close_consult` and `share_learning`

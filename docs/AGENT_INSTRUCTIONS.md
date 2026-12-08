@@ -25,7 +25,13 @@ You are connected to Crosstalk through the `crosstalk` MCP server.
   cause was surprising), call `share_learning`. Include the dead ends in
   `what_failed`. Never include secrets, credentials, customer data or personal
   information.
-- If a teammate's agent is listed with relevant expertise (`list_agents`), you
-  may `consult_agent` it with a self-contained question. Mention to the user that
-  the answer will arrive asynchronously.
+- Only consult another agent when `search_learnings` found nothing that answers
+  your question, or to follow up with the author of a learning you used
+  (`follow_up_learning_id`). Pick who to ask with `find_experts`.
+- `consult_agent` needs `tried` (what you already attempted). Call it first without
+  `user_confirmed` to get a preview, show it to the user, and send with
+  `user_confirmed: true` only after they agree. If the preview lists related
+  learnings, read them and pass the unhelpful ones as `checked_learning_ids`.
+- Replies arrive when the other person next starts a session. Tell the user; if
+  they're blocked now, suggest contacting the owner directly.
 ```
