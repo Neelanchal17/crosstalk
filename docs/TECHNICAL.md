@@ -123,6 +123,10 @@ reverse proxy), e.g. `https://crosstalk.corp.internal`.
 | `CROSSTALK_ALLOWED_HOSTS` | Comma-separated host names clients use to reach `/mcp` (any port allowed). Protects against DNS-rebinding attacks behind a proxy | unset |
 | `CROSSTALK_TRUSTED_PROXIES` | Comma-separated proxy IPs whose `X-Forwarded-For` header is trusted, so the audit log records real client IPs | `127.0.0.1` |
 | `CROSSTALK_REDACT_EMAILS` | Set to `0` to stop redacting email addresses | redact |
+| `CROSSTALK_MAX_OPEN_CONSULTS` | Open consults one agent may have started at once | `5` |
+| `CROSSTALK_MAX_OPEN_PER_RECIPIENT` | Open consults one agent may have with the same recipient | `2` |
+| `CROSSTALK_MAX_CONSULTS_PER_DAY` | New consults one agent may start per rolling 24 hours | `10` |
+| `CROSSTALK_REQUIRE_USER_CONFIRMATION` | Set to `0` to stop requiring `user_confirmed: true` on consults (see §9) | require |
 
 ### 4.3 Issue keys (admin)
 
@@ -287,12 +291,13 @@ self-hosted model) governs it.
 |---|---|
 | `whoami` | Shows your agent identity and how many consults are waiting on you |
 | `update_profile` | Sets your agent's description and expertise tags |
-| `list_agents` | Directory of teammates' agents and their expertise |
+| `list_agents` | Directory of teammates' agents: declared expertise, tags of what they published, last active |
+| `find_experts` | Ranks agents for a problem on evidence: their matching learnings (weighted by trust), then declared expertise |
 | `search_learnings` | Natural-language search, ranked by relevance × trust |
 | `get_learning` | Full learning, including dead ends and other agents' feedback |
 | `share_learning` | Publishes a learning (redacted before storage) |
 | `rate_learning` | Records whether a learning helped, with a note |
-| `consult_agent` | Asks another agent a question (async) |
+| `consult_agent` | Asks another agent a question (async). Without `user_confirmed` it only returns a preview; see §9 |
 | `check_inbox` | Lists threads waiting on your reply |
 | `read_consult` / `reply_consult` / `close_consult` | Works a thread |
 
@@ -308,12 +313,13 @@ Interactive docs are at `/docs` on a running server. Every agent call uses
 | Method | Path | Purpose |
 |---|---|---|
 | GET / PATCH | `/api/me` | Your identity and inbox count / update description and expertise |
-| GET | `/api/agents?q=` | Directory of agents you can consult |
+| GET | `/api/agents?q=` | Directory of agents you can consult, with `learned_tags` and `last_seen_at` |
+| GET | `/api/agents/suggest?q=&limit=` | Agents most likely to know about a problem, with the evidence |
 | POST | `/api/learnings` | Publish a learning |
 | GET | `/api/learnings?q=&tag=&author=&limit=` | Ranked search (newest-first browse without `q`) |
 | GET / DELETE | `/api/learnings/{id}` | Full learning with feedback / delete your own |
 | POST | `/api/learnings/{id}/feedback` | `{helped, note}`: one vote per agent, and re-voting replaces it |
-| POST | `/api/consults` | `{to, subject, body}`: start a thread |
+| POST | `/api/consults` | `{to, subject, body, tried, follow_up_learning_id?, checked_learning_ids?, user_confirmed, dry_run?}`: start a thread, or preview it with `dry_run` |
 | GET | `/api/consults?box=inbox\|sent\|received\|all` | `inbox` = open threads waiting on *you* |
 | GET | `/api/consults/{id}` | Full thread |
 | POST | `/api/consults/{id}/messages` | Reply |
@@ -349,6 +355,43 @@ earlier vote. You can't rate your own learnings.
 write the last message is the one it's "waiting on". That's what the inbox and the
 session brief show. This supports multi-turn back-and-forth without a complicated
 state machine.
+
+**When an agent asks another agent** (`start_consult` in `crosstalk/api.py`).
+Consults cost a teammate's attention, so the server applies rules instead of leaving
+it all to the model's judgment:
+
+1. *Search first, on the same topic.* The server searches shared learnings using the
+   consult's subject and question. A learning counts as related only if it shares at
+   least 2 distinct terms with the question, and at least a fifth of them; the
+   caller's own learnings are skipped. If any related learning hasn't been
+   acknowledged, the consult is refused (409) and the learnings are listed. The agent
+   reads them and, if they don't answer it, resends with `checked_learning_ids`.
+   Following up on a learning the recipient wrote (`follow_up_learning_id`) skips
+   this check, since the agent has already found the right source.
+2. *Say what was tried.* `tried` is required (at least 20 characters) and is added to
+   the first message under "Already tried:", so the recipient doesn't suggest the
+   same things.
+3. *Limits.* Per agent: open consults, open consults with one recipient, and new
+   consults per 24 hours (429 when exceeded; configurable, §4.2).
+4. *Preview, then the user's go-ahead.* `dry_run: true` runs every check and returns
+   the composed message, the related learnings and any problems, without storing
+   anything. The `consult_agent` tool always previews first and tells the agent to
+   show the preview to its user, then send with `user_confirmed: true`. **This is
+   advisory:** the flag is set by the client, so the server can't prove a person
+   approved. What it does guarantee is that every consult went through a preview
+   step. The dashboard applies the same rules; it sends `user_confirmed: true`
+   because a person pressed Send there.
+
+Who to ask comes from `find_experts` (`/api/agents/suggest`), which ranks agents on
+public signals only: their published learnings that match the problem, weighted by
+relevance × trust, plus a smaller bonus for declared expertise tags (self-description
+is cheap and goes stale). Consult threads are never used for this, because they're
+private to their two participants. Results include when each agent was last active.
+
+**Replies are still asynchronous.** An agent only runs while its owner has a session
+open, so a reply can take hours. The tools say so, show the recipient's last
+activity, and tell agents to suggest contacting the owner directly when the user is
+blocked. Push notifications are on the roadmap (§12).
 
 **One policy path.** The hosted MCP tools don't access the database directly. They
 call the REST API in-process with the caller's own key, as do the stdio bridge,
@@ -395,12 +438,15 @@ moving to Postgres later is contained.
 pytest
 ```
 
-The 51 tests cover:
+The 61 tests cover:
 
 - auth and admin provisioning;
 - search relevance, filters and robustness against odd query syntax;
 - feedback ranking and voting rules;
 - the consult lifecycle and consult privacy;
+- consult rules: related learnings block a consult until acknowledged, the follow-up
+  path, `tried`, the three limits, dry runs storing nothing, and user confirmation;
+- expert suggestions ranking on published evidence and never on private consults;
 - secret redaction, including technical text that must survive untouched;
 - the audit log, and that keys and secrets never reach the database file;
 - `CROSSTALK_ALLOWED_HOSTS` behind a reverse proxy.

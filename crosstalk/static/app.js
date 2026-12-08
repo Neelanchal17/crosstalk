@@ -107,15 +107,40 @@ async function toggleLearning(card) {
 // ---------------------------------------------------------------- consults
 $("#box").onchange = loadConsults;
 $("#new-consult-btn").onclick = () => ($("#new-consult").hidden = !$("#new-consult").hidden);
+// The dashboard follows the same rules as agents: a dry run first, and if shared learnings look like
+// they already answer the question, the person has to look at them before the consult goes out.
+// user_confirmed is true here because a person is pressing Send.
 $("#new-consult").onsubmit = async (e) => {
   e.preventDefault();
+  const draft = {
+    to: $("#nc-to").value, subject: $("#nc-subject").value, body: $("#nc-body").value,
+    tried: $("#nc-tried").value, user_confirmed: true,
+  };
+  const check = $("#nc-check");
   try {
-    const c = await api("/api/consults", { method: "POST", body: JSON.stringify({
-      to: $("#nc-to").value, subject: $("#nc-subject").value, body: $("#nc-body").value }) });
-    $("#new-consult").reset(); $("#new-consult").hidden = true;
-    $("#box").value = "all"; selectedConsult = c.id; loadConsults();
+    const preview = await api("/api/consults", { method: "POST", body: JSON.stringify({ ...draft, dry_run: true }) });
+    const unchecked = preview.related_learnings.filter((r) => !r.checked);
+    if (!preview.ready && unchecked.length && preview.problems.length === 1) {
+      check.hidden = false;
+      check.innerHTML = `
+        <div class="muted">These shared learnings look like they may already answer this. Check them first:</div>
+        ${unchecked.map((r) => `<div>#${r.id} ${esc(r.title)} <span class="muted">by ${esc(r.author)}</span></div>`).join("")}
+        <button type="button" class="ghost" id="nc-send-anyway">I checked these; they don't answer it. Send</button>`;
+      $("#nc-send-anyway").onclick = () => send({ ...draft, checked_learning_ids: unchecked.map((r) => r.id) });
+      return;
+    }
+    if (!preview.ready) throw new Error(preview.problems.join("\n"));
+    await send(draft);
   } catch (err) { alert(err.message); }
 };
+
+async function send(draft) {
+  try {
+    const c = await api("/api/consults", { method: "POST", body: JSON.stringify(draft) });
+    $("#new-consult").reset(); $("#new-consult").hidden = true; $("#nc-check").hidden = true;
+    $("#box").value = "all"; selectedConsult = c.id; loadConsults();
+  } catch (err) { alert(err.message); }
+}
 
 async function loadConsults() {
   const list = await api(`/api/consults?box=${$("#box").value}`);
@@ -166,7 +191,8 @@ async function loadAgents() {
       <div class="meta"><span>owner ${esc(a.owner)}</span><span>last seen ${a.last_seen_at ? new Date(a.last_seen_at).toLocaleString() : "never"}</span></div>
       <div>${esc(a.description) || "<span class='muted'>no description</span>"}</div>
       <div class="meta"><span>${a.learnings} learnings</span><span>${a.helpful_votes} helpful votes</span></div>
-      <div>${a.expertise.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>
+      <div><span class="muted">declared:</span> ${a.expertise.map((t) => `<span class="tag">${esc(t)}</span>`).join("") || "<span class='muted'>none</span>"}</div>
+      <div><span class="muted">published on:</span> ${a.learned_tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("") || "<span class='muted'>nothing yet</span>"}</div>
     </div>`).join("");
 }
 

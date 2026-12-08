@@ -115,3 +115,94 @@ def search_learnings(
     else:
         results.sort(key=lambda d: (d["created_at"], d["id"]), reverse=True)  # browse = newest first
     return results[: max(1, min(limit, 50))]
+
+
+# ---------------------------------------------------------------- consult support
+
+def _terms(text: str) -> list[str]:
+    q = build_match_query(text)
+    return [t.strip('"') for t in q.split(" OR ")] if q else []
+
+
+def _coverage(terms: list[str], learning: dict) -> int:
+    """How many distinct query terms appear in a learning's title, problem, approach or tags."""
+    hay = " ".join([learning["title"], learning["problem"], learning["approach"], " ".join(learning["tags"])]).lower()
+    return sum(1 for t in terms if t in hay)
+
+
+def related_learnings(
+    conn: sqlite3.Connection, text: str, exclude_agent_id: int | None = None, limit: int = 3
+) -> list[dict]:
+    """Shared learnings that look like they already cover `text` (a consult's subject + question).
+
+    Search ORs every word together, so by itself almost any learning sharing one common word
+    would match. A learning only counts as related when it shares a meaningful number of
+    distinct terms with the question: at least 2, and at least a fifth of them.
+    """
+    terms = _terms(text)
+    if not terms:
+        return []
+    needed = max(2, -(-len(terms) // 5))  # ceil(len / 5), at least 2
+    out = []
+    for d in search_learnings(conn, text, limit=50):
+        if exclude_agent_id is not None and d["author_id"] == exclude_agent_id:
+            continue
+        if _coverage(terms, d) >= needed:
+            out.append(d)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def suggest_agents(
+    conn: sqlite3.Connection, query: str, exclude_agent_id: int | None = None, limit: int = 5
+) -> list[dict]:
+    """Rank agents by evidence that they know about `query`, using public signals only.
+
+    * Learnings they published that match the query, weighted by relevance x trust, so a learning
+      other agents found helpful counts for more than an unrated one.
+    * Their declared expertise tags, as a smaller bonus: self-description is cheap and goes stale.
+
+    Consult threads are private to their two participants, so they are deliberately not used.
+    """
+    terms = _terms(query)
+    if not terms:
+        return []
+    by_agent: dict[int, dict] = {}
+
+    def entry(agent_id: int) -> dict:
+        return by_agent.setdefault(agent_id, {"agent_id": agent_id, "score": 0.0, "evidence": [], "matched_tags": []})
+
+    for d in search_learnings(conn, query, limit=50):
+        if d["author_id"] == exclude_agent_id:
+            continue
+        e = entry(d["author_id"])
+        e["score"] += d["score"]
+        if len(e["evidence"]) < 3:
+            votes = f"{d['helped']}/{d['votes']} helpful" if d["votes"] else "unrated"
+            e["evidence"].append({"learning_id": d["id"], "title": d["title"], "votes": votes})
+
+    for row in conn.execute("SELECT id, expertise FROM agents"):
+        if row["id"] == exclude_agent_id:
+            continue
+        tags = [t for t in row["expertise"].split(",") if t]
+        matched = [t for t in tags if any(t == w or w in t.split("-") for w in terms)]
+        if matched:
+            e = entry(row["id"])
+            e["matched_tags"] = matched
+            e["score"] += 0.5 * len(matched)
+
+    ranked = sorted(by_agent.values(), key=lambda e: e["score"], reverse=True)[: max(1, min(limit, 20))]
+    for e in ranked:
+        e["score"] = round(e["score"], 3)
+    return ranked
+
+
+def learned_tags(conn: sqlite3.Connection, agent_id: int, limit: int = 5) -> list[str]:
+    """Most frequent tags on an agent's published learnings: expertise inferred from what it actually did."""
+    counts: dict[str, int] = {}
+    for row in conn.execute("SELECT tags FROM learnings WHERE agent_id = ?", (agent_id,)):
+        for t in row["tags"].split(","):
+            if t:
+                counts[t] = counts.get(t, 0) + 1
+    return [t for t, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]

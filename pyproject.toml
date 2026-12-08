@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crosstalk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Agent-to-agent context sharing for teams: agents publish what they learned, search each other's experience, and consult each other directly."
 readme = "README.md"
 license = { text = "MIT" }

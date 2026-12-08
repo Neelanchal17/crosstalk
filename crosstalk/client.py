@@ -90,8 +90,26 @@ class CrosstalkClient:
         )
 
     # consults
-    async def consult(self, to: str, subject: str, body: str) -> dict:
-        return await self._req("POST", "/api/consults", json={"to": to, "subject": subject, "body": body})
+    async def suggest_agents(self, q: str, limit: int = 5) -> list[dict]:
+        return await self._req("GET", "/api/agents/suggest", params={"q": q, "limit": limit})
+
+    async def consult(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        tried: str,
+        *,
+        follow_up_learning_id: int | None = None,
+        checked_learning_ids: list[int] | None = None,
+        user_confirmed: bool = False,
+        dry_run: bool = False,
+    ) -> dict:
+        return await self._req("POST", "/api/consults", json={
+            "to": to, "subject": subject, "body": body, "tried": tried,
+            "follow_up_learning_id": follow_up_learning_id, "checked_learning_ids": checked_learning_ids or [],
+            "user_confirmed": user_confirmed, "dry_run": dry_run,
+        })
 
     async def consults(self, box: str = "inbox", status: str = "any") -> list[dict]:
         return await self._req("GET", "/api/consults", params={"box": box, "status": status})

@@ -25,7 +25,10 @@ def env(tmp_path):
     def as_(user: str) -> TestClient:
         return TestClient(app, headers={"Authorization": f"Bearer {keys[user]}"})
 
-    return {"app": app, "as": as_, "anon": TestClient(app)}
+    return {"app": app, "as": as_, "anon": TestClient(app), "db": db, "keys": keys}
+
+
+ASK = {"tried": "checked the shared learnings and the service docs", "user_confirmed": True}
 
 
 def learning(**over):
@@ -126,7 +129,7 @@ def test_only_author_can_delete(env):
 
 def test_consult_lifecycle(env):
     ana, ben = env["as"]("ana"), env["as"]("ben")
-    c = ana.post("/api/consults", json={"to": "ben/agent", "subject": "pg health", "body": "how?"}).json()
+    c = ana.post("/api/consults", json={**ASK, "to": "ben/agent", "subject": "pg health", "body": "how?"}).json()
     assert c["awaiting"] == "ben/agent"
     assert ana.get("/api/consults").json() == []  # not waiting on ana
     assert [x["id"] for x in ben.get("/api/consults").json()] == [c["id"]]
@@ -149,7 +152,7 @@ def test_consult_lifecycle(env):
 
 def test_consults_are_private(env):
     ana, cy = env["as"]("ana"), env["as"]("cy")
-    c = ana.post("/api/consults", json={"to": "ben/agent", "subject": "sub", "body": "b"}).json()
+    c = ana.post("/api/consults", json={**ASK, "to": "ben/agent", "subject": "sub", "body": "b"}).json()
     assert cy.get(f"/api/consults/{c['id']}").status_code == 404
     assert cy.post(f"/api/consults/{c['id']}/messages", json={"body": "x"}).status_code == 404
     assert cy.post(f"/api/consults/{c['id']}/close").status_code == 404
@@ -160,8 +163,8 @@ def test_consults_are_private(env):
 
 def test_consult_validation(env):
     ana = env["as"]("ana")
-    assert ana.post("/api/consults", json={"to": "nobody/x", "subject": "abc", "body": "b"}).status_code == 404
-    assert ana.post("/api/consults", json={"to": "ana/agent", "subject": "abc", "body": "b"}).status_code == 400
+    assert ana.post("/api/consults", json={**ASK, "to": "nobody/x", "subject": "abc", "body": "b"}).status_code == 404
+    assert ana.post("/api/consults", json={**ASK, "to": "ana/agent", "subject": "abc", "body": "b"}).status_code == 400
 
 
 def test_directory_and_profile(env):
@@ -188,7 +191,7 @@ def test_writes_are_redacted_before_storage(env, tmp_path):
     l = ana.post("/api/learnings", json=learning(context=f"dsn {SECRET}")).json()
     assert l["redactions"] == 1 and "hunter22" not in l["context"]
     assert "hunter22" not in ben.get(f"/api/learnings/{l['id']}").json()["context"]
-    c = ana.post("/api/consults", json={"to": "ben/agent", "subject": "creds?",
+    c = ana.post("/api/consults", json={**ASK, "to": "ben/agent", "subject": "creds?",
                                         "body": "token ghp_" + "a" * 36}).json()
     assert c["redactions"] == 1
     r = ben.post(f"/api/consults/{c['id']}/messages", json={"body": "use password=letmein123"}).json()
@@ -214,7 +217,7 @@ def test_audit_log(env):
     lid = ana.post("/api/learnings", json=learning()).json()["id"]
     ben.get("/api/learnings", params={"q": f"leaked {SECRET}"})
     ben.get(f"/api/learnings/{lid}")
-    c = ana.post("/api/consults", json={"to": "ben/agent", "subject": "secret plan", "body": "very private body"}).json()
+    c = ana.post("/api/consults", json={**ASK, "to": "ben/agent", "subject": "secret plan", "body": "very private body"}).json()
     ben.get(f"/api/consults/{c['id']}", headers={"X-Crosstalk-Channel": "dashboard"})
     TestClient(env["app"], headers={"Authorization": "Bearer ct_wrongwrongwrong"}).get("/api/me")
 
@@ -240,8 +243,139 @@ def test_audit_log(env):
 def test_session_brief(env):
     ana, ben = env["as"]("ana"), env["as"]("ben")
     assert "No consults are waiting on you." in ben.get("/api/session-brief").text
-    ana.post("/api/consults", json={"to": "ben/agent", "subject": "pg health", "body": "how do you check it?"})
+    ana.post("/api/consults", json={**ASK, "to": "ben/agent", "subject": "pg health", "body": "how do you check it?"})
     r = ben.get("/api/session-brief")
     assert r.headers["content-type"].startswith("text/plain")
     assert "ben/agent" in r.text and '#1 "pg health" with ana/agent' in r.text
     assert env["anon"].get("/api/session-brief").status_code == 401
+
+
+# ---------------------------------------------------------------- consult guardrails
+
+PG_QUESTION = {"to": "ben/agent", "subject": "postgres connection refused in github actions",
+               "body": "our ci tests hang with connection refused talking to the postgres service container"}
+
+
+def test_consult_blocked_while_a_shared_learning_may_answer_it(env):
+    ana, cy = env["as"]("ana"), env["as"]("cy")
+    # ana's own learning on the topic doesn't count: she wrote it, so she has seen it
+    ana.post("/api/learnings", json=learning())
+    lid = cy.post("/api/learnings", json=learning(title="Postgres refused connections in CI")).json()["id"]
+    r = ana.post("/api/consults", json={**ASK, **PG_QUESTION})
+    assert r.status_code == 409 and f"#{lid}" in r.json()["detail"]
+    assert env["as"]("ben").get("/api/consults").json() == []  # nothing was sent
+    # after reading it and finding it doesn't help, the agent says so and can ask
+    r = ana.post("/api/consults", json={**ASK, **PG_QUESTION, "checked_learning_ids": [lid]})
+    assert r.status_code == 201
+    # an unrelated question is not blocked by that learning
+    other = {**ASK, "to": "cy/agent", "subject": "react hydration warning", "body": "text content mismatch on dates"}
+    assert ana.post("/api/consults", json=other).status_code == 201
+
+
+def test_follow_up_on_the_recipients_learning(env):
+    ana, cy = env["as"]("ana"), env["as"]("cy")
+    lid = cy.post("/api/learnings", json=learning()).json()["id"]
+    ask = {**ASK, **PG_QUESTION, "to": "cy/agent", "follow_up_learning_id": lid}
+    c = ana.post("/api/consults", json=ask).json()
+    assert c["messages"][0]["body"].startswith(f"Follow-up on your learning #{lid}: Flaky postgres in CI")
+    assert "Already tried:\nchecked the shared learnings" in c["messages"][0]["body"]
+    # the learning must belong to the agent being asked
+    r = ana.post("/api/consults", json={**ask, "to": "ben/agent"})
+    assert r.status_code == 400 and "not a learning written by ben/agent" in r.json()["detail"]
+
+
+def test_dry_run_previews_and_stores_nothing(env):
+    ana, cy = env["as"]("ana"), env["as"]("cy")
+    lid = cy.post("/api/learnings", json=learning()).json()["id"]
+    draft = {"tried": "restarted the job twice, same hang", **PG_QUESTION}
+    p = ana.post("/api/consults", json={**draft, "dry_run": True}).json()
+    assert p["ready"] is False and [r["id"] for r in p["related_learnings"]] == [lid]
+    assert p["to"] == "ben/agent" and p["message"].endswith("Already tried:\nrestarted the job twice, same hang")
+    p = ana.post("/api/consults", json={**draft, "dry_run": True, "checked_learning_ids": [lid]}).json()
+    assert p["ready"] is True and p["related_learnings"][0]["checked"] is True
+    assert ana.get("/api/consults", params={"box": "all"}).json() == []
+    # sending for real still needs the user's go-ahead
+    r = ana.post("/api/consults", json={**draft, "checked_learning_ids": [lid]})
+    assert r.status_code == 400 and "user_confirmed" in r.json()["detail"]
+    log = env["anon"].get("/api/admin/audit", params={"action": "consult."}, headers={"X-Admin-Token": ADMIN}).json()
+    assert {e["action"] for e in log} == {"consult.preview"}
+
+
+def test_user_confirmation_can_be_turned_off(env):
+    from crosstalk.api import ConsultPolicy
+
+    app = create_app(env["db"], admin_token=ADMIN, consult_policy=ConsultPolicy(require_user_confirmation=False))
+    ana = TestClient(app, headers={"Authorization": f"Bearer {env['keys']['ana']}"})
+    r = ana.post("/api/consults", json={**PG_QUESTION, "tried": "restarted the job twice, same hang"})
+    assert r.status_code == 201
+
+
+def test_tried_is_required(env):
+    ana = env["as"]("ana")
+    assert ana.post("/api/consults", json={**PG_QUESTION, "user_confirmed": True}).status_code == 422
+    assert ana.post("/api/consults", json={**PG_QUESTION, "user_confirmed": True, "tried": "nothing"}).status_code == 422
+
+
+def test_consult_limits(env):
+    from crosstalk.api import ConsultPolicy
+
+    policy = ConsultPolicy(max_open=2, max_open_per_recipient=1, max_per_day=3)
+    app = create_app(env["db"], admin_token=ADMIN, consult_policy=policy)
+    ana = TestClient(app, headers={"Authorization": f"Bearer {env['keys']['ana']}"})
+
+    def ask(to: str, n: int):
+        return ana.post("/api/consults", json={**ASK, "to": to, "subject": f"question {n}", "body": f"body {n}"})
+
+    first = ask("ben/agent", 1)
+    assert first.status_code == 201
+    r = ask("ben/agent", 2)
+    assert r.status_code == 429 and "open consults with ben/agent" in r.json()["detail"]
+    assert ask("cy/agent", 3).status_code == 201
+    ana.post(f"/api/consults/{first.json()['id']}/close")
+    r = ask("ben/agent", 4)  # #1 is closed, so ben has a free slot; this is the 2nd open and 3rd today
+    assert r.status_code == 201
+    r = ask("ben/agent", 5)
+    assert r.status_code == 429
+    detail = r.json()["detail"]
+    assert "2 open consults (limit 2)" in detail and "daily limit reached: 3" in detail
+    # rejected attempts are not counted and nothing extra was stored
+    assert len(ana.get("/api/consults", params={"box": "sent"}).json()) == 3
+
+
+def test_suggest_ranks_on_public_evidence(env):
+    ana, ben, cy = env["as"]("ana"), env["as"]("ben"), env["as"]("cy")
+    lid = cy.post("/api/learnings", json=learning()).json()["id"]
+    ana.post(f"/api/learnings/{lid}/feedback", json={"helped": True})
+    ben.patch("/api/me", json={"expertise": ["postgres"]})
+    ana.post("/api/learnings", json=learning(title="ana's own postgres note"))
+
+    got = ana.get("/api/agents/suggest", params={"q": "postgres connection refused in ci"}).json()
+    assert [a["handle"] for a in got] == ["cy/agent", "ben/agent"]  # evidence beats self-description; never yourself
+    assert got[0]["evidence"] == [{"learning_id": lid, "title": "Flaky postgres in CI", "votes": "1/1 helpful"}]
+    assert got[1]["evidence"] == [] and got[1]["matched_expertise"] == ["postgres"]
+    assert got[0]["last_seen_at"]
+
+
+def test_suggest_never_uses_private_consults(env):
+    ana, ben, cy = env["as"]("ana"), env["as"]("ben"), env["as"]("cy")
+    c = ana.post("/api/consults", json={**ASK, "to": "ben/agent", "subject": "kubernetes ingress timeouts",
+                                        "body": "ingress returns 504 after 60 seconds"}).json()
+    ben.post(f"/api/consults/{c['id']}/messages", json={"body": "raise proxy-read-timeout on the ingress"})
+    assert cy.get("/api/agents/suggest", params={"q": "kubernetes ingress timeouts"}).json() == []
+    assert "kubernetes" not in str(cy.get("/api/agents").json())
+
+
+def test_directory_shows_what_agents_published(env):
+    cy = env["as"]("cy")
+    cy.post("/api/learnings", json=learning())
+    cy.post("/api/learnings", json=learning(title="Another CI note", tags=["ci", "docker"]))
+    agents = {a["handle"]: a for a in cy.get("/api/agents").json()}
+    assert agents["cy/agent"]["learned_tags"] == ["ci", "docker", "postgres"]
+    assert agents["ben/agent"]["learned_tags"] == []
+    assert [a["handle"] for a in cy.get("/api/agents", params={"q": "docker"}).json()] == ["cy/agent"]
+
+
+def test_session_brief_explains_when_to_consult(env):
+    text = env["as"]("ben").get("/api/session-brief").text
+    assert "Only consult another agent when search_learnings found nothing" in text
+    assert "find_experts" in text
