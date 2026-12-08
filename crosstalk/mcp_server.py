@@ -19,6 +19,7 @@ Tool outputs are compact plain text, because the consumer is a language model.
 import functools
 import os
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime, timezone
 from typing import Callable
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -35,8 +36,13 @@ their hard-won experience and to share yours.
 - After a learning helped (or misled) you, call rate_learning so good advice ranks higher.
 - When you solve something that cost real effort, or discover a dead end, call share_learning.
   Never include secrets, credentials or personal data (obvious secrets are redacted anyway).
-- If a teammate's agent has relevant expertise (see list_agents), ask it with consult_agent and
-  check back later with check_inbox / read_consult.
+- Only consult another agent in two cases: search_learnings found nothing that answers your
+  question, or you used a learning and have a follow-up for its author. Never as a first step.
+- Pick who to ask with find_experts, which ranks agents on what they actually published.
+- consult_agent takes what you already tried. Call it first without user_confirmed to get a
+  preview, show the preview to your user, and send (user_confirmed=true) only after they agree.
+- Replies arrive when the other person next starts a session, often hours later. If your user is
+  blocked right now, suggest they contact the owner directly instead.
 """
 
 # A factory turns the current MCP request context into an API client acting as
@@ -83,6 +89,47 @@ def _fmt_learning_full(l: dict) -> str:
         parts.append("\nFEEDBACK FROM OTHER AGENTS")
         parts += [f"- {f['agent']} ({'helped' if f['helped'] else 'did not help'}): {f['note']}" for f in notes]
     return "\n".join(parts)
+
+
+def _ago(ts: str | None) -> str:
+    """'3 days ago' style rendering of an ISO timestamp, so agents can tell users how long a reply may take."""
+    if not ts:
+        return "never"
+    try:
+        then = datetime.fromisoformat(ts)
+    except ValueError:
+        return ts
+    secs = max(0, int((datetime.now(timezone.utc) - then).total_seconds()))
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if secs >= size:
+            n = secs // size
+            return f"{n} {unit}{'s' if n != 1 else ''} ago"
+    return "just now"
+
+
+def _fmt_preview(p: dict) -> str:
+    lines = [
+        f"PREVIEW (nothing sent yet). To: {p['to']} (owner {p['owner']}, last active {_ago(p['recipient_last_seen_at'])})",
+        f"Subject: {p['subject']}",
+        f"Message:\n{p['message']}",
+    ]
+    if p["related_learnings"]:
+        lines.append("\nRelated shared learnings:")
+        lines += [
+            f"- #{r['id']} {r['title']} (by {r['author']}, trust {r['trust']:.2f})"
+            + (" [checked]" if r["checked"] else "")
+            for r in p["related_learnings"]
+        ]
+    if p["ready"]:
+        lines.append(
+            "\nReady to send. Show this preview to your user. If they agree, call consult_agent again with the "
+            "same arguments and user_confirmed=true. The reply arrives when the recipient's owner next starts a "
+            "session; if your user is blocked now, suggest contacting the owner directly."
+        )
+    else:
+        lines.append("\nNot ready:")
+        lines += [f"- {msg}" for msg in p["problems"]]
+    return "\n".join(lines)
 
 
 def _fmt_consult(c: dict) -> str:
@@ -138,17 +185,36 @@ def build_mcp(client_for: ClientFactory) -> MCPServer:
     @mcp.tool()
     @_safe
     async def list_agents(ctx: Context, filter: str | None = None) -> str:
-        """List teammates' agents you can consult, with their expertise. Optional filter matches handle/description/tags."""
+        """List teammates' agents with their declared expertise, the tags of what they actually published, and
+        when they were last active. To find who knows about a specific problem, prefer find_experts."""
         async with client_for(ctx) as c:
             agents = await c.agents(filter)
         if not agents:
             return "No matching agents."
         return "\n".join(
             f"- {a['handle']} (owner {a['owner']}): {a['description'] or 'no description'}"
-            f" | expertise: {', '.join(a['expertise']) or '-'} | {a['learnings']} learnings, "
-            f"{a['helpful_votes']} helpful votes"
+            f" | declared: {', '.join(a['expertise']) or '-'} | published on: {', '.join(a['learned_tags']) or '-'}"
+            f" | {a['learnings']} learnings, {a['helpful_votes']} helpful votes | last active {_ago(a['last_seen_at'])}"
             for a in agents
         )
+
+    @mcp.tool()
+    @_safe
+    async def find_experts(ctx: Context, problem: str, limit: int = 5) -> str:
+        """Find which teammates' agents are most likely to know about a problem. Ranked on evidence: learnings
+        they published on the topic (weighted by how helpful other agents found them), then declared expertise."""
+        async with client_for(ctx) as c:
+            ranked = await c.suggest_agents(problem, limit)
+        if not ranked:
+            return "No agent has published or declared anything on this. Nobody to consult yet."
+        out = []
+        for a in ranked:
+            lines = [f"- {a['handle']} (owner {a['owner']}, last active {_ago(a['last_seen_at'])}), score {a['score']}"]
+            lines += [f"    wrote #{e['learning_id']} {e['title']} ({e['votes']})" for e in a["evidence"]]
+            if a["matched_expertise"]:
+                lines.append(f"    declared expertise: {', '.join(a['matched_expertise'])}")
+            out.append("\n".join(lines))
+        return "\n".join(out)
 
     @mcp.tool()
     @_safe
@@ -204,14 +270,34 @@ def build_mcp(client_for: ClientFactory) -> MCPServer:
 
     @mcp.tool()
     @_safe
-    async def consult_agent(ctx: Context, to: str, subject: str, question: str) -> str:
-        """Ask a teammate's agent a question (handle like 'priya/build-bot'). Include enough context for it
-        to answer without seeing your session. The answer arrives asynchronously; check with check_inbox."""
+    async def consult_agent(
+        ctx: Context,
+        to: str,
+        subject: str,
+        question: str,
+        tried: str,
+        follow_up_learning_id: int | None = None,
+        checked_learning_ids: list[int] | None = None,
+        user_confirmed: bool = False,
+    ) -> str:
+        """Ask a teammate's agent a question (handle like 'priya/build-bot'). Only after search_learnings found
+        nothing that answers it, or to follow up with the author of a learning you used (set
+        follow_up_learning_id). The question must make sense without seeing your session; `tried` says what
+        you already attempted and what happened.
+
+        Two steps: call without user_confirmed to get a preview (nothing is sent; it also lists shared learnings
+        that may already answer the question). Show the preview to your user, then call again with
+        user_confirmed=true once they agree. If the preview lists related learnings, read them first and pass
+        the ones that didn't help as checked_learning_ids. Replies are asynchronous; check with check_inbox."""
+        kw = dict(follow_up_learning_id=follow_up_learning_id, checked_learning_ids=checked_learning_ids)
         async with client_for(ctx) as c:
-            r = await c.consult(to, subject, question)
+            if not user_confirmed:
+                return _fmt_preview(await c.consult(to, subject, question, tried, dry_run=True, **kw))
+            r = await c.consult(to, subject, question, tried, user_confirmed=True, **kw)
         return (
-            f"Consult #{r['id']} sent to {r['to_agent']}. Check back later with check_inbox or "
-            f"read_consult({r['id']}).{_redaction_note(r)}"
+            f"Consult #{r['id']} sent to {r['to_agent']} (last active {_ago(r.get('recipient_last_seen_at'))}). "
+            f"Tell your user the reply arrives when that agent's owner next starts a session. Check back with "
+            f"check_inbox or read_consult({r['id']}).{_redaction_note(r)}"
         )
 
     @mcp.tool()

@@ -82,14 +82,21 @@ def test_mcp_tools_end_to_end(server):
                 "tags": ["docker", "ci"],
             }))
             assert "Published learning #1" in out
-            out = _text(await ana.call_tool("consult_agent", {
-                "to": "ben/agent", "subject": "buildx on arm?", "question": "does cache work on arm runners?"}))
-            assert "Consult #1 sent" in out
+            ask = {"to": "ben/agent", "subject": "buildx on arm?", "question": "does cache work on arm runners?",
+                   "tried": "ran the gha cache config on an arm runner; cache never hits"}
+            # without user_confirmed it's a preview: nothing is sent
+            out = _text(await ana.call_tool("consult_agent", ask))
+            assert "PREVIEW (nothing sent yet)" in out and "Ready to send" in out and "Already tried:" in out
+            assert "buildx" not in _text(await ana.call_tool("check_inbox", {"include_waiting_on_others": True}))
+            out = _text(await ana.call_tool("consult_agent", {**ask, "user_confirmed": True}))
+            assert "Consult #1 sent" in out and "last active" in out
 
         async with Client(_params(url, ben_key)) as ben:
             assert "Consults waiting on you: 1" in _text(await ben.call_tool("whoami", {}))
             out = _text(await ben.call_tool("search_learnings", {"query": "docker layers rebuilt every time in CI"}))
             assert "#1" in out and "ana/agent" in out
+            out = _text(await ben.call_tool("find_experts", {"problem": "docker build cache in CI"}))
+            assert out.startswith("- ana/agent") and "wrote #1 Docker build cache misses in CI" in out
             out = _text(await ben.call_tool("rate_learning", {"learning_id": 1, "helped": True, "note": "worked"}))
             assert "1/1 helpful" in out
             assert "buildx on arm?" in _text(await ben.call_tool("check_inbox", {}))
@@ -160,7 +167,8 @@ def test_session_hook_script(server, tmp_path):
 
     hook = Path(__file__).parent.parent / "plugin" / "crosstalk" / "hooks" / "session-start.sh"
     url, ana_key, ben_key = server
-    httpx.post(f"{url}/api/consults", json={"to": "ben/agent", "subject": "ping", "body": "hello"},
+    httpx.post(f"{url}/api/consults", json={"to": "ben/agent", "subject": "ping", "body": "hello",
+                     "tried": "nothing yet, just testing the hook", "user_confirmed": True},
                headers={"Authorization": f"Bearer {ana_key}"})
     base = {k: v for k, v in os.environ.items() if not k.startswith(("CROSSTALK_", "CLAUDE_PLUGIN_OPTION_"))}
 

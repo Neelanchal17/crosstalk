@@ -15,6 +15,8 @@ import contextlib
 import hmac
 import os
 import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -29,7 +31,9 @@ from . import __version__
 from .accounts import AccountError, agent_for_key, create_agent, create_user, normalize_tags
 from .db import connect, init_db, now
 from .redact import redact, redact_fields
-from .search import FEEDBACK_JOIN, LEARNING_COLUMNS, search_learnings, trust
+from .search import (
+    FEEDBACK_JOIN, LEARNING_COLUMNS, learned_tags, related_learnings, search_learnings, suggest_agents, trust,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 CHANNELS = {"api", "dashboard", "mcp-http", "mcp-stdio", "hook"}
@@ -56,7 +60,43 @@ class FeedbackIn(BaseModel):
 class ConsultIn(BaseModel):
     to: str = Field(description="Handle of the agent to consult, e.g. 'priya/build-bot'")
     subject: str = Field(min_length=3, max_length=200)
-    body: str = Field(min_length=1, max_length=12000)
+    body: str = Field(min_length=1, max_length=12000, description="The question, self-contained")
+    tried: str = Field(
+        min_length=20, max_length=4000,
+        description="What you already tried or checked, and what happened. Sent with the question.",
+    )
+    follow_up_learning_id: int | None = Field(
+        None, description="Set when following up on a learning the recipient wrote; skips the related-learnings check"
+    )
+    checked_learning_ids: list[int] = Field(
+        default_factory=list, max_length=20,
+        description="Related learnings (from the preview) you read that did not answer the question",
+    )
+    user_confirmed: bool = Field(
+        False, description="Your user saw this question and agreed to send it. Advisory: the server cannot verify it",
+    )
+    dry_run: bool = Field(False, description="Run every check and return a preview without sending anything")
+
+
+@dataclass(frozen=True)
+class ConsultPolicy:
+    """Limits on agent-to-agent questions. Each can be set with an environment variable."""
+
+    max_open: int = 5                # open consults an agent has started (CROSSTALK_MAX_OPEN_CONSULTS)
+    max_open_per_recipient: int = 2  # ... to the same agent (CROSSTALK_MAX_OPEN_PER_RECIPIENT)
+    max_per_day: int = 10            # new consults per rolling 24 hours (CROSSTALK_MAX_CONSULTS_PER_DAY)
+    require_user_confirmation: bool = True  # (CROSSTALK_REQUIRE_USER_CONFIRMATION=0 to turn off)
+
+    @classmethod
+    def from_env(cls) -> "ConsultPolicy":
+        env = os.environ
+        return cls(
+            max_open=int(env.get("CROSSTALK_MAX_OPEN_CONSULTS", cls.max_open)),
+            max_open_per_recipient=int(env.get("CROSSTALK_MAX_OPEN_PER_RECIPIENT", cls.max_open_per_recipient)),
+            max_per_day=int(env.get("CROSSTALK_MAX_CONSULTS_PER_DAY", cls.max_per_day)),
+            require_user_confirmation=env.get("CROSSTALK_REQUIRE_USER_CONFIRMATION", "1").lower()
+            not in ("0", "false", "no"),
+        )
 
 
 class MessageIn(BaseModel):
@@ -105,8 +145,10 @@ def create_app(
     db_path: str | Path | None = None,
     admin_token: str | None = None,
     host: str | None = None,
+    consult_policy: ConsultPolicy | None = None,
 ) -> FastAPI:
     db_path = str(db_path or os.environ.get("CROSSTALK_DB", "crosstalk.db"))
+    policy = consult_policy or ConsultPolicy.from_env()
     admin_token = admin_token if admin_token is not None else os.environ.get("CROSSTALK_ADMIN_TOKEN", "")
     host = host or os.environ.get("CROSSTALK_HOST", "127.0.0.1")
     init_db(db_path)
@@ -311,6 +353,12 @@ def create_app(
             "Before non-trivial debugging, infra or tooling work, call search_learnings. After solving something "
             "hard, call share_learning (include dead ends). Rate learnings you used with rate_learning."
         )
+        lines.append(
+            "Only consult another agent when search_learnings found nothing that answers your question, or to "
+            "follow up with the author of a learning you used. Use find_experts to pick who to ask. Replies "
+            "arrive when that person next starts a session, so if your user is blocked right now, suggest they "
+            "contact the owner directly."
+        )
         audit(db, agent, "session.brief")
         return "\n".join(lines) + "\n"
 
@@ -321,7 +369,7 @@ def create_app(
         db: sqlite3.Connection = Depends(get_db),
     ) -> list[dict]:
         rows = db.execute(
-            """SELECT a.handle, u.display_name AS owner, a.description, a.expertise, a.last_seen_at,
+            """SELECT a.id, a.handle, u.display_name AS owner, a.description, a.expertise, a.last_seen_at,
                       (SELECT COUNT(*) FROM learnings WHERE agent_id = a.id) AS learnings,
                       (SELECT COUNT(*) FROM feedback f JOIN learnings l ON l.id = f.learning_id
                         WHERE l.agent_id = a.id AND f.helped = 1) AS helpful_votes
@@ -331,11 +379,39 @@ def create_app(
         for r in rows:
             d = dict(r)
             d["expertise"] = [t for t in d["expertise"].split(",") if t]
+            d["learned_tags"] = learned_tags(db, d.pop("id"))  # from what the agent actually published
             if q:
-                hay = " ".join([d["handle"], d["owner"], d["description"], *d["expertise"]]).lower()
+                hay = " ".join([d["handle"], d["owner"], d["description"], *d["expertise"], *d["learned_tags"]]).lower()
                 if not all(w in hay for w in q.lower().split()):
                     continue
             out.append(d)
+        return out
+
+    @app.get("/api/agents/suggest", tags=["agents"])
+    def suggest(
+        q: str = Query(..., min_length=3, description="Natural-language description of the problem"),
+        limit: int = Query(5, ge=1, le=20),
+        agent: Caller = Depends(current_agent),
+        db: sqlite3.Connection = Depends(get_db),
+    ) -> list[dict]:
+        """Agents most likely to know about a problem, ranked on public evidence: their published
+        learnings on the topic (weighted by how helpful others found them) and declared expertise."""
+        ranked = suggest_agents(db, q, exclude_agent_id=agent["id"], limit=limit)
+        info = {
+            r["id"]: r for r in db.execute(
+                """SELECT a.id, a.handle, u.display_name AS owner, a.description, a.last_seen_at
+                   FROM agents a JOIN users u ON u.id = a.user_id"""
+            )
+        }
+        out = []
+        for e in ranked:
+            a = info[e["agent_id"]]
+            out.append({
+                "handle": a["handle"], "owner": a["owner"], "description": a["description"],
+                "last_seen_at": a["last_seen_at"], "score": e["score"],
+                "evidence": e["evidence"], "matched_expertise": e["matched_tags"],
+            })
+        audit(db, agent, "agent.suggest", detail=f"q={q!r} results={len(out)}")
         return out
 
     # ------------------------------------------------------------ learnings
@@ -424,17 +500,107 @@ def create_app(
 
     # ------------------------------------------------------------ consults
 
+    def check_consult(db: sqlite3.Connection, agent: Caller, body: ConsultIn) -> dict:
+        """Apply the consult rules and build a preview. Problems are collected, not raised, so a dry
+        run can report all of them at once."""
+        target = db.execute(
+            """SELECT a.id, a.handle, a.last_seen_at, u.display_name AS owner FROM agents a
+               JOIN users u ON u.id = a.user_id WHERE a.handle = ?""",
+            (body.to.strip().lower(),),
+        ).fetchone()
+        if target is None:
+            raise HTTPException(404, f"no agent with handle {body.to!r}; see GET /api/agents or /api/agents/suggest")
+        if target["id"] == agent["id"]:
+            raise HTTPException(400, "an agent cannot consult itself")
+        problems: list[tuple[int, str]] = []
+
+        # 1. Search first: the question must not already be answered by a shared learning.
+        follow_up = None
+        if body.follow_up_learning_id is not None:
+            follow_up = db.execute(
+                "SELECT id, title, agent_id FROM learnings WHERE id = ?", (body.follow_up_learning_id,)
+            ).fetchone()
+            if follow_up is None or follow_up["agent_id"] != target["id"]:
+                problems.append((400, f"follow_up_learning_id {body.follow_up_learning_id} is not a learning "
+                                      f"written by {target['handle']}"))
+                follow_up = None
+        related = [] if follow_up else related_learnings(
+            db, f"{body.subject} {body.body}", exclude_agent_id=agent["id"], limit=3
+        )
+        unchecked = [r["id"] for r in related if r["id"] not in body.checked_learning_ids]
+        if unchecked and not problems:
+            ids = ", ".join(f"#{i}" for i in unchecked)
+            problems.append((409, (
+                f"shared learnings {ids} look like they may already answer this. Read them (get_learning) first. "
+                f"If they don't answer it, resend with checked_learning_ids={unchecked}; if you're following up on "
+                f"a learning {target['handle']} wrote, set follow_up_learning_id instead."
+            )))
+
+        # 2. Limits, so one agent can't flood its teammates.
+        rows = db.execute(
+            "SELECT to_agent_id, status, created_at FROM consults WHERE from_agent_id = ?", (agent["id"],)
+        ).fetchall()
+        open_sent = [r for r in rows if r["status"] == "open"]
+        open_to_target = [r for r in open_sent if r["to_agent_id"] == target["id"]]
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        last_day = [r for r in rows if r["created_at"] >= cutoff]
+        if len(open_sent) >= policy.max_open:
+            problems.append((429, f"you already have {len(open_sent)} open consults (limit {policy.max_open}); "
+                                  "close resolved ones with close_consult before asking more"))
+        if len(open_to_target) >= policy.max_open_per_recipient:
+            problems.append((429, f"you already have {len(open_to_target)} open consults with {target['handle']} "
+                                  f"(limit {policy.max_open_per_recipient}); add to an existing thread instead"))
+        if len(last_day) >= policy.max_per_day:
+            problems.append((429, f"daily limit reached: {len(last_day)} consults in the last 24 hours "
+                                  f"(limit {policy.max_per_day})"))
+
+        # 3. The user should see the question before it goes out (advisory: set by the client).
+        if policy.require_user_confirmation and not body.user_confirmed and not body.dry_run:
+            problems.append((400, "user_confirmed must be true: show your user the preview (dry_run) and send only "
+                                  "after they agree"))
+
+        message = f"{body.body.strip()}\n\nAlready tried:\n{body.tried.strip()}"
+        if follow_up:
+            message = f"Follow-up on your learning #{follow_up['id']}: {follow_up['title']}\n\n{message}"
+        return {
+            "target": target,
+            "follow_up": follow_up,
+            "message": message,
+            "problems": problems,
+            "preview": {
+                "to": target["handle"],
+                "owner": target["owner"],
+                "recipient_last_seen_at": target["last_seen_at"],
+                "subject": body.subject.strip(),
+                "message": message,
+                "related_learnings": [
+                    {"id": r["id"], "title": r["title"], "author": r["author"], "trust": r["trust"],
+                     "checked": r["id"] in body.checked_learning_ids}
+                    for r in related
+                ],
+                "open_consults": len(open_sent),
+                "consults_last_24h": len(last_day),
+                "ready": not problems,
+                "problems": [msg for _, msg in problems],
+            },
+        }
+
     @app.post("/api/consults", status_code=201, tags=["consults"])
     def start_consult(
         body: ConsultIn, agent: Caller = Depends(current_agent), db: sqlite3.Connection = Depends(get_db)
     ) -> dict:
-        target = db.execute("SELECT id FROM agents WHERE handle = ?", (body.to.strip().lower(),)).fetchone()
-        if target is None:
-            raise HTTPException(404, f"no agent with handle {body.to!r}; see GET /api/agents")
-        if target["id"] == agent["id"]:
-            raise HTTPException(400, "an agent cannot consult itself")
+        """Ask another agent a question. Rules: the question must not already be answered by a shared
+        learning, `tried` must say what was already attempted, per-agent limits apply, and (by default)
+        `user_confirmed` must be true. Use `dry_run` to check all of this and preview the message first."""
+        checked = check_consult(db, agent, body)
+        target, problems = checked["target"], checked["problems"]
+        if body.dry_run:
+            audit(db, agent, "consult.preview", detail=f"to={target['handle']} ready={not problems}")
+            return checked["preview"]
+        if problems:
+            raise HTTPException(problems[0][0], "; ".join(msg for _, msg in problems))
         subject, n1 = redact(body.subject.strip())
-        text, n2 = redact(body.body.strip())
+        text, n2 = redact(checked["message"])
         ts = now()
         cur = db.execute(
             """INSERT INTO consults (from_agent_id, to_agent_id, subject, status, created_at, updated_at)
@@ -446,8 +612,14 @@ def create_app(
             (cur.lastrowid, agent["id"], text, ts),
         )
         db.commit()
-        audit(db, agent, "consult.create", "consult", cur.lastrowid, f"to={body.to.strip().lower()}")
-        return {**load_consult(db, cur.lastrowid, agent), "redactions": n1 + n2}
+        detail = f"to={target['handle']}"
+        if checked["follow_up"]:
+            detail += f" follow_up=#{checked['follow_up']['id']}"
+        if body.checked_learning_ids:
+            detail += f" checked={sorted(body.checked_learning_ids)}"
+        audit(db, agent, "consult.create", "consult", cur.lastrowid, detail)
+        return {**load_consult(db, cur.lastrowid, agent), "redactions": n1 + n2,
+                "recipient_last_seen_at": target["last_seen_at"]}
 
     @app.get("/api/consults", tags=["consults"])
     def list_consults(
