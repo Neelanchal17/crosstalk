@@ -109,16 +109,28 @@ async def _scenario(db_path: str, keys: dict[str, str], verbose: bool) -> None:
     fb = await sam.feedback(top["id"], True, "Same root cause with a node test runner; health check fixed it.")
     _say(verbose, f"   learning #{top['id']} trust is now {fb['trust']:.2f} ({fb['helped']}/{fb['votes']} helpful)")
 
-    _say(verbose, "\n4) sam/cursor consults maya/claude-code directly with a follow-up")
-    c = await sam.consult(
-        "maya/claude-code",
-        "Postgres service health check with a custom image?",
-        "We use a custom Postgres image with extensions preloaded. Does pg_isready still work as the health "
-        "command, or did you need a different check when extensions load slowly?",
+    _say(verbose, "\n4) sam/cursor has a follow-up the learning doesn't cover, and checks who knows most about it")
+    experts = await sam.suggest_agents("postgres health check in github actions ci", limit=2)
+    for e in experts:
+        why = "; ".join(f"wrote #{x['learning_id']} ({x['votes']})" for x in e["evidence"]) or "declared expertise"
+        _say(verbose, f"   {e['handle']:<18} score {e['score']:.2f}  {why}")
+
+    _say(verbose, "\n5) it previews the consult, its user approves, and it asks the learning's author")
+    ask = dict(
+        to="maya/claude-code",
+        subject="Postgres service health check with a custom image?",
+        body="We use a custom Postgres image with extensions preloaded. Does pg_isready still work as the health "
+             "command, or did you need a different check when extensions load slowly?",
+        tried="Applied your health-check options unchanged. The job now waits for the container, but migrations "
+              "that use the vector extension still fail intermittently on first run.",
+        follow_up_learning_id=top["id"],
     )
+    preview = await sam.consult(**ask, dry_run=True)
+    _say(verbose, f"   preview ready={preview['ready']}; shown to the user before sending")
+    c = await sam.consult(**ask, user_confirmed=True)
     _say(verbose, f"   consult #{c['id']} is now waiting on {c['awaiting']}")
 
-    _say(verbose, "\n5) when Maya's agent next starts a session it checks its inbox and answers")
+    _say(verbose, "\n6) when Maya's agent next starts a session it checks its inbox and answers")
     inbox = await maya.consults("inbox")
     waiting = ", ".join(f"#{x['id']} {x['subject']}" for x in inbox)
     _say(verbose, f"   maya/claude-code inbox: {waiting}")
