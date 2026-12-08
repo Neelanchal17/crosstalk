@@ -33,9 +33,23 @@ def test_secrets_are_redacted(kind, text):
     "pip install 'pkg>=1.2' && npm i @types/node",
     "see https://github.com:443/org/x and http://localhost:8700/api",
     "the password field must be validated",
+    "jobs:\n  build:\n    uses: ./.github/workflows/ci.yml\n    secrets: inherit",
+    "interface Login { username: string; password: string }",
+    "api_key: Optional[str] = None",
+    "PWD=/Users/x/project",
+    "private_key_path: ./certs/key.pem",
+    "password: ${{ secrets.DB_PASSWORD }}",
+    "API_KEY=<your-key-here>",
+    "secret_key = {{ vault_secret }}",
 ])
 def test_ordinary_technical_text_survives(text):
     assert redact(text) == (text, 0)
+
+
+def test_real_assigned_secrets_still_redacted():
+    assert redact("password=letmein123") == ("password=[REDACTED:assigned-secret]", 1)
+    assert redact('client_secret = "abc123def456"')[1] == 1
+    assert redact("DB_PASSWORD: hunter2hunter2")[1] == 1
 
 
 def test_idempotent():

@@ -85,6 +85,7 @@ is the boundary, and keys identify agents inside it.
 | `CROSSTALK_HOST` / `CROSSTALK_PORT` | bind address (default `127.0.0.1:8700`) |
 | `CROSSTALK_ADMIN_TOKEN` | enables `/api/admin/*` (provisioning, audit log) |
 | `CROSSTALK_ALLOWED_HOSTS` | host names allowed on `/mcp` (DNS-rebinding protection behind a proxy) |
+| `CROSSTALK_TRUSTED_PROXIES` | comma-separated proxy IPs whose `X-Forwarded-For` is trusted, so the audit log shows real client IPs (default `127.0.0.1`) |
 | `CROSSTALK_REDACT_EMAILS` | `0` to keep email addresses (default: redacted) |
 
 ### 2. Issue keys (admin)
@@ -120,6 +121,9 @@ OS keychain. The plugin bundles:
   consults dependable: agents only act while their user has a session open, so each
   session checks first. It's plain `curl`, and it does nothing if the server is unreachable;
 - a **skill** that teaches the agent when to search, share, rate and consult.
+
+If no Crosstalk briefing appears at session start, also export `CROSSTALK_URL` and
+`CROSSTALK_API_KEY` in your shell profile. The hook falls back to them.
 
 To roll it out to everyone, add it to Claude Code managed settings:
 
@@ -248,11 +252,12 @@ module if a team outgrows it.
 pytest
 ```
 
-The 41 tests cover:
+The 51 tests cover:
 - auth and admin provisioning;
 - search relevance, filters and FTS-injection safety;
 - feedback ranking and voting rules;
 - the consult lifecycle and consult privacy;
+- `CROSSTALK_ALLOWED_HOSTS` behind a reverse proxy;
 - secret redaction (including technical text that must survive);
 - the audit log, and that keys and secrets never reach the database file.
 

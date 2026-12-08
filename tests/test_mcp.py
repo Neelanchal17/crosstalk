@@ -176,3 +176,38 @@ def test_session_hook_script(server, tmp_path):
     assert r.returncode == 0 and r.stdout == ""
     r = run(CROSSTALK_URL=url, CROSSTALK_API_KEY="ct_bad")                                # bad key
     assert r.returncode == 0 and r.stdout == ""
+
+
+def test_allowed_hosts_for_reverse_proxy(tmp_path):
+    """CROSSTALK_ALLOWED_HOSTS: the configured name is accepted on /mcp (with or without port), others rejected."""
+    db = tmp_path / "h.db"
+    init_db(db)
+    conn = connect(db)
+    create_user(conn, "ana")
+    _, key = create_agent(conn, "ana", "agent")
+    conn.close()
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "crosstalk", "--db", str(db), "serve", "--host", "127.0.0.1", "--port", str(port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={**os.environ, "CROSSTALK_ALLOWED_HOSTS": "crosstalk.test"},
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                httpx.get(f"{url}/api/health")
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+        hdrs = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
+        for host in ("crosstalk.test", "crosstalk.test:443"):
+            r = httpx.post(f"{url}/mcp", json=init, headers={**hdrs, "Host": host})
+            assert r.status_code == 200, (host, r.status_code, r.text)
+        r = httpx.post(f"{url}/mcp", json=init, headers={**hdrs, "Host": "evil.test"})
+        assert r.status_code in (400, 421), r.status_code
+    finally:
+        proc.terminate()
+        proc.wait(5)

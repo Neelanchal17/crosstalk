@@ -584,17 +584,18 @@ def query_audit(
 def _transport_security(host: str):
     """DNS-rebinding protection: on for localhost by default, or an explicit allowlist.
 
-    Behind an internal reverse proxy, set CROSSTALK_ALLOWED_HOSTS to the public
-    host name(s), e.g. "crosstalk.corp.internal,crosstalk.corp.internal:443".
+    Behind an internal reverse proxy, set CROSSTALK_ALLOWED_HOSTS to the host
+    name(s) clients use, e.g. "crosstalk.corp.internal" (any port is accepted).
     """
     from mcp.server.transport_security import TransportSecuritySettings
 
-    allowed = [h.strip() for h in os.environ.get("CROSSTALK_ALLOWED_HOSTS", "").split(",") if h.strip()]
-    if allowed:
+    names = [h.strip() for h in os.environ.get("CROSSTALK_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    if names:
+        hosts = [v for h in names for v in (h, f"{h}:*")]  # the SDK matches exactly, or "name:*" for any port
         return TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=allowed,
-            allowed_origins=[f"https://{h}" for h in allowed] + [f"http://{h}" for h in allowed],
+            allowed_hosts=hosts,
+            allowed_origins=[f"{scheme}://{h}" for scheme in ("https", "http") for h in hosts],
         )
     return None  # the MCP SDK applies its localhost defaults when host is a loopback address
 

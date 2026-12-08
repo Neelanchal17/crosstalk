@@ -75,7 +75,10 @@ def main(argv: list[str] | None = None) -> None:
 
             print(f"Crosstalk dashboard: http://{args.host}:{args.port}   API docs: /docs", file=sys.stderr)
             print(f"Hosted MCP endpoint:  http://{args.host}:{args.port}/mcp", file=sys.stderr)
-            uvicorn.run(create_app(_db_path(args), host=args.host), host=args.host, port=args.port)
+            # Trust X-Forwarded-For only from these proxies, so the audit log records real client IPs.
+            trusted = os.environ.get("CROSSTALK_TRUSTED_PROXIES", "127.0.0.1")
+            uvicorn.run(create_app(_db_path(args), host=args.host), host=args.host, port=args.port,
+                        proxy_headers=True, forwarded_allow_ips=trusted)
         elif args.cmd == "mcp":
             from .mcp_server import main as mcp_main
 

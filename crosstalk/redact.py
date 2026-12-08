@@ -34,11 +34,20 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("bearer-token", re.compile(r"(?i)(\bbearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{16,}")),
     # scheme://user:password@host  -> keep scheme/user/host, drop the password
     ("url-password", re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)(?!\[REDACTED)[^\s@/]+(@)", re.I)),
-    # password = "...", api_key: ..., client_secret=..., etc.
+    # password = "...", api_key: ..., client_secret=..., etc. Values that are clearly not secrets
+    # (type names, placeholders, env/template references, file paths) are left alone; see _NOT_A_SECRET.
     ("assigned-secret", re.compile(
-        r"(?i)(\b[\w.-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)"
+        r"(?i)(\b[\w.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)"
         r"[\w.-]*\s*[=:]\s*)(['\"]?)(?!\[REDACTED)([^\s'\",;]{4,})\2")),
 ]
+
+_NOT_A_SECRET = re.compile(
+    r"(?i)^(?:string|str|int|integer|bool|boolean|true|false|null|none|nil|undefined|inherit|required|optional"
+    r"|changeme|redacted|secret|password|placeholder|example|xxx+|\*+)$"  # type names / placeholders
+    r"|^optional\[|^list\[|^dict\["                                         # type annotations
+    r"|^[$<{%]"                                                             # ${ENV}, <your-key>, {{ tpl }}, %VAR%
+    r"|^(?:/|\./|\.\./|~)"                                                   # file paths
+)
 
 # user@host addresses, but not git-over-ssh remotes like git@github.com:org/repo.git
 _EMAIL = re.compile(r"(?<![\w.+-])(?!git@)[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w:])")
@@ -62,11 +71,22 @@ def redact(text: str) -> tuple[str, int]:
             if kind == "url-password":
                 return m.group(1) + tag + m.group(2)
             if kind == "assigned-secret":
+                if _NOT_A_SECRET.search(m.group(3)):
+                    return m.group(0)
                 return m.group(1) + tag
             return tag
 
-        text, n = pat.subn(repl, text)
-        total += n
+        count = 0
+
+        def counting(m: re.Match[str], repl=repl) -> str:
+            nonlocal count
+            out = repl(m)
+            if out != m.group(0):
+                count += 1
+            return out
+
+        text = pat.sub(counting, text)
+        total += count
     if _redact_emails():
         text, n = _EMAIL.subn("[REDACTED:email]", text)
         total += n
