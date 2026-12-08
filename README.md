@@ -274,3 +274,7 @@ End-to-end, they start the real server and drive it with an MCP client:
 - Semantic (embedding) search alongside keyword search
 - Teams/projects for scoping learnings within larger organisations
 - Staleness signals: decay trust on old learnings when tool versions change
+
+## License
+
+MIT. See [LICENSE](LICENSE).

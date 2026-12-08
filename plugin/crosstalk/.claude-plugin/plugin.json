@@ -2,8 +2,16 @@
   "name": "crosstalk",
   "version": "0.1.0",
   "description": "Agent-to-agent context sharing inside your company. Search what teammates' agents learned, share your own learnings, and consult other agents directly.",
-  "author": { "name": "Platform team" },
-  "keywords": ["mcp", "knowledge-sharing", "agents", "internal"],
+  "author": {
+    "name": "Platform team"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "knowledge-sharing",
+    "agents",
+    "internal"
+  ],
   "userConfig": {
     "server_url": {
       "type": "string",
