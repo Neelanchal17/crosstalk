@@ -125,9 +125,24 @@ def _terms(text: str) -> list[str]:
 
 
 def _coverage(terms: list[str], learning: dict) -> int:
-    """How many distinct query terms appear in a learning's title, problem, approach or tags."""
-    hay = " ".join([learning["title"], learning["problem"], learning["approach"], " ".join(learning["tags"])]).lower()
-    return sum(1 for t in terms if t in hay)
+    """How many distinct query terms start a word in a learning's title, problem, approach or tags.
+
+    Matching at a word start (not anywhere) stops short terms like "ci" from counting inside
+    "specific" or "efficient"; "hang" still matches "hangs".
+    """
+    tags = learning["tags"] if isinstance(learning["tags"], list) else learning["tags"].split(",")
+    hay = " ".join([learning["title"], learning["problem"], learning["approach"], " ".join(tags)]).lower()
+    return sum(1 for t in terms if re.search(rf"(?<![\w]){re.escape(t)}", hay))
+
+
+def _needed(terms: list[str]) -> int:
+    return max(2, -(-len(terms) // 5))  # ceil(len / 5), at least 2
+
+
+def covers(text: str, learning: dict) -> bool:
+    """Whether a learning shares enough distinct terms with `text` to count as being about the same thing."""
+    terms = _terms(text)
+    return bool(terms) and _coverage(terms, learning) >= _needed(terms)
 
 
 def related_learnings(
@@ -142,7 +157,7 @@ def related_learnings(
     terms = _terms(text)
     if not terms:
         return []
-    needed = max(2, -(-len(terms) // 5))  # ceil(len / 5), at least 2
+    needed = _needed(terms)
     out = []
     for d in search_learnings(conn, text, limit=50):
         if exclude_agent_id is not None and d["author_id"] == exclude_agent_id:
