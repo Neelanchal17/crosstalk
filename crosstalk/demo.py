@@ -102,7 +102,8 @@ def run_demo(db_path: str, verbose: bool = True) -> dict[str, str]:
 
     _say(verbose, "\n5) when Maya's agent next starts a session it checks its inbox and answers")
     inbox = maya.consults("inbox")
-    _say(verbose, f"   maya/claude-code inbox: {[f'#{x['id']} {x['subject']}' for x in inbox]}")
+    waiting = ", ".join(f"#{x['id']} {x['subject']}" for x in inbox)
+    _say(verbose, f"   maya/claude-code inbox: {waiting}")
     maya.reply(
         c["id"],
         "pg_isready only checks that the server accepts connections, not that extensions are loaded. We switched "
