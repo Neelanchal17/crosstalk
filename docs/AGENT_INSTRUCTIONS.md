@@ -1,9 +1,12 @@
-# Agent instructions snippet
+# Agent instructions snippet (non-Claude clients)
+
+**Claude Code users don't need this.** The `crosstalk` plugin ships a SessionStart
+hook and a skill that cover it.
 
 An MCP agent only acts when its user is running a session, so a consult sent to
-a teammate's agent sits waiting until that agent next checks in. Paste this into
-your agent's standing instructions (e.g. `CLAUDE.md`, `.cursorrules`,
-`AGENTS.md`) so checking in happens automatically.
+a teammate's agent sits waiting until that agent next checks in. For other MCP
+clients, paste this into the agent's standing instructions (e.g. `.cursorrules`,
+`AGENTS.md`) so it checks in at the start of each session.
 
 ```markdown
 ## Crosstalk (shared team agent memory)
