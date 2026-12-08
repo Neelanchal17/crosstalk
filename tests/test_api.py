@@ -379,3 +379,20 @@ def test_session_brief_explains_when_to_consult(env):
     text = env["as"]("ben").get("/api/session-brief").text
     assert "Only consult another agent when search_learnings found nothing" in text
     assert "find_experts" in text
+
+
+def test_follow_up_must_be_about_the_question(env):
+    """Any learning the recipient wrote must not become a key that skips the search check."""
+    ana, cy = env["as"]("ana"), env["as"]("cy")
+    lid = cy.post("/api/learnings", json=learning()).json()["id"]  # about postgres in CI
+    r = ana.post("/api/consults", json={**ASK, "to": "cy/agent", "follow_up_learning_id": lid,
+                                        "subject": "kubernetes ingress timeouts", "body": "ingress returns 504"})
+    assert r.status_code == 400 and "doesn't look related" in r.json()["detail"]
+
+
+def test_short_terms_only_match_whole_words():
+    from crosstalk.search import covers
+
+    note = {"title": "Specific efficient builds", "problem": "slow", "approach": "be efficient", "tags": []}
+    assert not covers("ci efficient", note)  # "ci" must not match inside "specific"/"efficient"
+    assert covers("efficient builds", note)

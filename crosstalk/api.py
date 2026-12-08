@@ -32,7 +32,8 @@ from .accounts import AccountError, agent_for_key, create_agent, create_user, no
 from .db import connect, init_db, now
 from .redact import redact, redact_fields
 from .search import (
-    FEEDBACK_JOIN, LEARNING_COLUMNS, learned_tags, related_learnings, search_learnings, suggest_agents, trust,
+    FEEDBACK_JOIN, LEARNING_COLUMNS, covers, learned_tags, related_learnings, search_learnings, suggest_agents,
+    trust,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -516,17 +517,22 @@ def create_app(
 
         # 1. Search first: the question must not already be answered by a shared learning.
         follow_up = None
+        question = f"{body.subject} {body.body}"
         if body.follow_up_learning_id is not None:
             follow_up = db.execute(
-                "SELECT id, title, agent_id FROM learnings WHERE id = ?", (body.follow_up_learning_id,)
+                "SELECT id, title, problem, approach, tags, agent_id FROM learnings WHERE id = ?",
+                (body.follow_up_learning_id,),
             ).fetchone()
             if follow_up is None or follow_up["agent_id"] != target["id"]:
                 problems.append((400, f"follow_up_learning_id {body.follow_up_learning_id} is not a learning "
                                       f"written by {target['handle']}"))
                 follow_up = None
-        related = [] if follow_up else related_learnings(
-            db, f"{body.subject} {body.body}", exclude_agent_id=agent["id"], limit=3
-        )
+            elif not covers(question, dict(follow_up)):
+                # Otherwise any learning the recipient ever wrote would let an agent skip the search check.
+                problems.append((400, f"learning #{follow_up['id']} ({follow_up['title']}) doesn't look related to "
+                                      "this question, so it can't be used as a follow-up"))
+                follow_up = None
+        related = [] if follow_up else related_learnings(db, question, exclude_agent_id=agent["id"], limit=3)
         unchecked = [r["id"] for r in related if r["id"] not in body.checked_learning_ids]
         if unchecked and not problems:
             ids = ", ".join(f"#{i}" for i in unchecked)

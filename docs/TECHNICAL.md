@@ -362,12 +362,16 @@ it all to the model's judgment:
 
 1. *Search first, on the same topic.* The server searches shared learnings using the
    consult's subject and question. A learning counts as related only if it shares at
-   least 2 distinct terms with the question, and at least a fifth of them; the
-   caller's own learnings are skipped. If any related learning hasn't been
+   least 2 distinct whole-word terms with the question, and at least a fifth of them;
+   the caller's own learnings are skipped. If any related learning hasn't been
    acknowledged, the consult is refused (409) and the learnings are listed. The agent
    reads them and, if they don't answer it, resends with `checked_learning_ids`.
-   Following up on a learning the recipient wrote (`follow_up_learning_id`) skips
-   this check, since the agent has already found the right source.
+   What the server guarantees is that related learnings are always put in front of
+   the agent before a consult can go out; the acknowledgement itself is
+   self-reported, like `user_confirmed`. Following up on a learning the recipient
+   wrote (`follow_up_learning_id`) skips the search, but only if that learning is
+   related to the question by the same test, so an unrelated learning can't be used
+   to get around it.
 2. *Say what was tried.* `tried` is required (at least 20 characters) and is added to
    the first message under "Already tried:", so the recipient doesn't suggest the
    same things.
@@ -438,14 +442,15 @@ moving to Postgres later is contained.
 pytest
 ```
 
-The 61 tests cover:
+The 63 tests cover:
 
 - auth and admin provisioning;
 - search relevance, filters and robustness against odd query syntax;
 - feedback ranking and voting rules;
 - the consult lifecycle and consult privacy;
 - consult rules: related learnings block a consult until acknowledged, the follow-up
-  path, `tried`, the three limits, dry runs storing nothing, and user confirmation;
+  path (which must be on-topic), `tried`, the three limits, dry runs storing nothing,
+  and user confirmation;
 - expert suggestions ranking on published evidence and never on private consults;
 - secret redaction, including technical text that must survive untouched;
 - the audit log, and that keys and secrets never reach the database file;
